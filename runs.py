@@ -115,8 +115,8 @@ class RunStore:
                          "at": time.time()}
                 run["exploit_runs"].append(entry)
                 run["artifacts"]["exploit"] = kwargs.get("script")
-                for f in entry["flags"]:
-                    if f not in {x["flag"] for x in run["flags"]}:
+                for f in entry["flags"]:  # once per place it was seen: a flag seen locally can show up remotely too
+                    if (f, target) not in {(x["flag"], x["target"]) for x in run["flags"]}:
                         run["flags"].append({"flag": f, "target": target, "at": entry["at"]})
             elif tool == "exploit_template" and ok and isinstance(result, dict):
                 run["artifacts"]["exploit"] = result.get("path")
@@ -216,7 +216,7 @@ class RunStore:
             raise ValueError("status must be success | failed | aborted")
         with self.lock:
             run = self.get(run_id)
-            detected = [x["flag"] for x in run["flags"]]
+            detected = list(dict.fromkeys(x["flag"] for x in run["flags"]))
             if flag and flag not in detected:
                 raise ValueError("flag was not detected by exploit_run in this run; report only a detected flag "
                                  f"(detected: {detected or 'none'})")
