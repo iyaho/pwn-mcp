@@ -3,6 +3,11 @@
 CTF pwn 도구를 샌드박스(Docker 컨테이너) 안에서 실행해주는 MCP 서버.
 기법 판단은 Claude 쪽 스킬(`ctf-pwn`, `heap-exploitation` 등)이 맡고, 이 서버는 실제 실행만 맡는다.
 
+## 문서
+
+- [튜토리얼](docs/tutorial.md): 예제 문제 하나를 빌드부터 플래그까지 따라 하기
+- [매뉴얼](docs/manual.md): 설치, 도구 인자 전체, run과 단계, 네트워크 규칙, 문제 해결
+
 ## 도구
 
 | 그룹 | 도구 |
@@ -154,3 +159,4 @@ python3 tests/e2e.py tests/vuln stdio docker run -i --rm --cap-add=SYS_PTRACE --
 run_start → 업로드 → `binary_info` → `crash_offset`(=40) → gdb 세션 → ret2win 템플릿 → `exploit_run`에서 `flag{test}` 감지 →
 `run_finish`(추측한 플래그 거부 포함), 결과의 `_pwn` stage 값, 원격 허용 목록과 경로 탈출 차단, Ghidra 이미지면 `re_*`까지 확인한다.
 패널 mod 테스트는 `claude plugin test mods/pwn-panel`. HTTP 모드는 `tests/e2e.py tests/vuln http <URL> <TOKEN>`.
+`tests/serve.py <바이너리> [포트]`는 원격 실행을 연습할 때 쓰는 대상 서버다(튜토리얼 7절).
