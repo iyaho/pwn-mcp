@@ -135,12 +135,41 @@ class RunStore:
                     m["over_budget"] = spent > run["time_budget_min"] * 60
         return m
 
-    def check_remote(self, run_id: str, target: str) -> None:
-        run = self.get(run_id)
-        if not run["allow_remote"]:
-            raise PermissionError(f"run {run_id} does not allow remote execution (allow_remote=false)")
-        if run["target"] and target != run["target"]:
-            raise PermissionError(f"run {run_id} targets {run['target']}, not {target}")
+    def _open_runs(self) -> list[dict]:
+        """Every run still running, those of an earlier server process included."""
+        with self.lock:
+            for f in self.work.glob("*/run-*.json"):
+                rid = f.stem[4:]
+                if rid not in self.runs:
+                    try:
+                        self.runs[rid] = json.loads(f.read_text())
+                    except (OSError, ValueError):
+                        continue
+            return [r for r in self.runs.values() if r.get("status") == "running"]
+
+    def check_remote(self, run_id: str | None, target: str) -> None:
+        """Refuse a remote exploit run its run does not allow. Called without a run_id too: a call that
+        leaves it out is still held to any open run that names this target and forbids remote."""
+        host = target.rpartition(":")[0]
+        if run_id:
+            run = self.get(run_id)
+            if not run["allow_remote"]:
+                raise PermissionError(f"run {run_id} does not allow remote execution (allow_remote=false)")
+            if run["target"] and target != run["target"]:
+                raise PermissionError(f"run {run_id} targets {run['target']}, not {target}")
+            return
+        for run in self._open_runs():
+            if run["target"] and not run["allow_remote"] and run["target"].rpartition(":")[0] == host:
+                raise PermissionError(f"run {run['run_id']} forbids remote execution against {run['target']}; "
+                                      "a call without run_id does not lift that")
+
+    def guarded_host_in(self, text: str) -> str | None:
+        """The remote host of an open run that text mentions, if any (loopback names aside)."""
+        for run in self._open_runs():
+            host = (run["target"] or "").rpartition(":")[0]
+            if host and host not in ("localhost", "127.0.0.1", "::1", "0.0.0.0") and host in text:
+                return host
+        return None
 
     def stage(self, run_id: str, stage: int, status: str, briefing: str) -> dict:
         if stage not in STAGES:

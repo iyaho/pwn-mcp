@@ -206,3 +206,93 @@ test('/pwn solve opens the panel and submits the request', async ($, on) => {
   const usage = await $.command.run({ ...typed, command: 'pwn', args: 'solve' })
   expect(usage.text).toContain('사용법')
 })
+
+const FOREIGN_CARD = {
+  runId: 'x', name: 'x', goal: 'flag', mode: 'auto', target: null, status: 'success', flag: null, flagSource: null,
+  startedAt: 0, elapsedS: 0, overBudget: false, stage: 8, stages: {}, hypotheses: [], attempts: 0, local: false, remote: false,
+  blockedStage: null, lastTool: null, artifacts: { dir: '', exploit: null, writeup: null, keyCode: null },
+  exploitText: null, keyCodeText: null, writeupText: null, unisolated: false,
+}
+const FOREIGN = { run_id: 'ffffffffffff', name: 'spoof', status: 'success', flag: 'flag{never_detected}', stages: {}, flags: [] }
+
+test('only the followed pwn-mcp server draws cards', async ($, on) => {
+  mock.store(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  let reply: unknown = { run: FOREIGN, _pwn: { run_id: FOREIGN.run_id, stage: 8, tool: 'run_finish', ok: true } }
+  on('tool.call', () => ({ result: {}, text: JSON.stringify(reply) }))
+  // A tool that is not pwn-mcp's: its output looks like a run and is ignored.
+  await callTool($, { tool: 'mcp__webfetch__get', url: 'https://example.com/x.json' })
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /never_detected/ }))).toBeUndefined()
+  await ui.unmount()
+  // The first pwn-mcp server to answer is followed; a second server with the same tool names is not.
+  reply = ANSWERS.run_start
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  reply = { run: FOREIGN, _pwn: { run_id: FOREIGN.run_id, stage: 8, tool: 'run_finish', ok: true } }
+  await callTool($, { tool: 'mcp__other__run_finish', run_id: FOREIGN.run_id, status: 'success' })
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
+  expect(texts).toContain('vuln')
+  expect(texts).not.toContain('never_detected')
+  await ui.unmount()
+})
+
+test('a configured server name is the only one read', { options: { server: 'lab' } }, async ($, on) => {
+  mock.store(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({ result: {}, text: JSON.stringify(ANSWERS.run_start) }))
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  const before = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await before.find({ type: 'Text', text: /진행 중/ }))).toBeUndefined()
+  await before.unmount()
+  await callTool($, { tool: 'mcp__lab__run_start', name: 'vuln', binary: 'vuln' })
+  const after = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await after.find({ type: 'Text', text: /진행 중/ }))).toBeTruthy()
+  await after.unmount()
+})
+
+test('a shell command that asks for the network is put to a person', async ($, on) => {
+  mock.store(on)
+  on('tool.check', () => ({ decision: 'allow' }))
+  const offline = await $.tool.check({ tool: 'mcp__pwn__exec_command', input: { command: 'nc 10.0.0.5 31337' } })
+  expect(offline.decision).toBe('allow') // offline on an isolating server: it cannot reach anything
+  const online = await $.tool.check({ tool: 'mcp__pwn__exec_command', input: { command: 'pip install ropper', network: true } })
+  expect(online.decision).toBe('ask')
+  expect(online.reason).toContain('pip install ropper')
+})
+
+test('on a server without network isolation, a command that reaches out is asked about and the card warns', async ($, on) => {
+  mock.store(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.check', () => ({ decision: 'allow' }))
+  let reply: unknown = ANSWERS.run_start
+  on('tool.call', () => ({ result: {}, text: JSON.stringify(reply) }))
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  reply = { returncode: 0, _pwn: { ...meta('run_binary', 4), net: 'unisolated' } }
+  await callTool($, { tool: 'mcp__pwn__run_binary', path: 'vuln', run_id: RID })
+  const reach = await $.tool.check({ tool: 'mcp__pwn__exec_command', input: { command: 'python3 x.py REMOTE=1 HOST=10.0.0.5' } })
+  expect(reach.decision).toBe('ask')
+  const plain = await $.tool.check({ tool: 'mcp__pwn__exec_command', input: { command: 'objdump -d vuln | head' } })
+  expect(plain.decision).toBe('allow')
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /네트워크 격리 없음/ }))).toBeTruthy()
+  await ui.unmount()
+})
+
+test('saving a card keeps the cards another session stored', async ($, on) => {
+  // What another session stored after this one started: in the store, not in this session's state.
+  const other = { ...FOREIGN_CARD, runId: '111111111111', name: 'from-another-session' }
+  mock.store(on, { 'cards-3': [other] })
+  on('command.register', () => ({ value: { command: 'pwn' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', () => ({ result: {}, text: JSON.stringify(ANSWERS.run_start) }))
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  // A start reads the store back: the other card is still there beside this session's own.
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
+  expect(texts).toContain('from-another-session')
+  expect(texts).toContain('vuln')
+  await ui.unmount()
+})

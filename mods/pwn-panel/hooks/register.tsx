@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { Card, Stage, StageStatus } from '../types'
 
@@ -11,9 +11,10 @@ import type { Card, Stage, StageStatus } from '../types'
 const PANE = 'pwn-panel'
 const TITLE = 'pwn 풀이'
 const KEEP = 30 // cards kept, newest last
-const STORE_KEY = 'cards-2'
+const STORE_KEY = 'cards-3'
 
-const cards = atom({ plugin: 'pwn-panel', key: 'cards' } as const, [], { shape: 'cards-2' })
+const cards = atom({ plugin: 'pwn-panel', key: 'cards' } as const, [], { shape: 'cards-3' })
+const link = atom({ plugin: 'pwn-panel', key: 'link' } as const, { server: '', unisolated: false }, { shape: 'link-1' })
 const opened = atom({ plugin: 'pwn-panel', key: 'opened' } as const, [], { shape: 'opened-1' })
 
 const STAGE_NAMES: Record<string, string> = {
@@ -30,7 +31,25 @@ const BADGE: Record<Card['status'], { label: string; color: string }> = {
 const MAX_TEXT = 20000
 
 type Obj = Record<string, unknown>
-type Meta = { run_id: string | null; stage: number | null; tool: string; ok: boolean; run_elapsed_s?: number; over_budget?: boolean }
+type Meta = { run_id: string | null; stage: number | null; tool: string; ok: boolean; run_elapsed_s?: number; over_budget?: boolean; net?: string }
+
+// Only results of pwn-mcp's own tools are read, and only from the one server the panel follows:
+// another server's output that happens to look like a run draws no card.
+const PWN_TOOLS = new Set([
+  'upload_file', 'upload_url', 'read_file', 'download_file', 'list_files', 'binary_info', 'rop_search', 'strings_search',
+  'run_binary', 'crash_offset', 'gdb_start', 'gdb_cmd', 'gdb_stop', 'exploit_template', 'exploit_run',
+  're_analyze', 're_functions', 're_decompile', 're_xrefs', 're_strings', 're_imports',
+  'run_start', 'run_stage', 'run_hypothesis', 'run_finish', 'exec_command',
+])
+
+/** `mcp__<server>__<tool>` taken apart, when the tool is one of pwn-mcp's. */
+export function pwnTool(name: string): { server: string; tool: string } | null {
+  const m = /^mcp__(.+)__([a-z]+(?:_[a-z]+)*)$/.exec(name)
+  return m?.[1] && m[2] && PWN_TOOLS.has(m[2]) ? { server: m[1], tool: m[2] } : null
+}
+
+// What in a shell command reaches another host: asked about where the server cannot isolate local runs.
+const REACHES_OUT = /\bREMOTE\b|remote\(|\b(nc|ncat|netcat|socat|telnet|curl|wget|ssh|scp)\b|\/dev\/tcp\//
 
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
 const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null)
@@ -73,7 +92,7 @@ function blank(runId: string): Card {
     runId, name: runId, goal: '?', mode: '?', target: null, status: 'running', flag: null, flagSource: null,
     startedAt: 0, elapsedS: 0, overBudget: false, stage: 1, stages: emptyStages(), hypotheses: [], attempts: 0,
     local: false, remote: false, blockedStage: null, lastTool: null,
-    artifacts: { dir: '', exploit: null, writeup: null, keyCode: null }, exploitText: null, keyCodeText: null, writeupText: null,
+    artifacts: { dir: '', exploit: null, writeup: null, keyCode: null }, exploitText: null, keyCodeText: null, writeupText: null, unisolated: false,
   }
 }
 
@@ -132,11 +151,12 @@ export function applyCall(list: Card[], tool: string, input: Obj, body: Obj | nu
   if (!runId) return list
   const at = list.findIndex(c => c.runId === runId)
   let card = run ? fromRun(run, list[at]) : { ...(list[at] ?? blank(runId)) }
-  const short = tool.replace(/^mcp__.+?__/, '')
+  const short = pwnTool(tool)?.tool ?? tool
   if (meta) {
     card.lastTool = short
     if (typeof meta.run_elapsed_s === 'number' && card.status === 'running') card.elapsedS = meta.run_elapsed_s
     card.overBudget = meta.over_budget === true
+    if (meta.net === 'unisolated') card.unisolated = true
     const n = meta.stage ? String(meta.stage) : null
     if (n && meta.ok && !run) {
       const st = card.stages[n] ?? { name: STAGE_NAMES[n] ?? n, status: 'pending', briefing: null }
@@ -176,7 +196,21 @@ const USAGE = [
   '        /pwn panel  패널 열기 · /pwn clear  지난 카드 지우기',
 ].join('\n')
 
-export const register: Register = on => {
+// The store is shared by every session: write one card into what is there now, never the whole list.
+async function persist($: EngineInterface, card: Card | undefined, drop?: (c: Card) => boolean): Promise<void> {
+  for (let i = 0; i < 5; i++) {
+    const held = await $.store.get(STORE_KEY, { isVersioned: true })
+    let list = Array.isArray(held.value) ? (held.value as Card[]) : []
+    if (drop) list = list.filter(c => !drop(c))
+    if (card) list = [...list.filter(c => c.runId !== card.runId), card]
+    const set = await $.store.set(STORE_KEY, list.slice(-KEEP), { ifVersion: held.version })
+    if (set.isSet) return
+  }
+}
+
+export const register: Register = (on, options) => {
+  const pinned = typeof options?.server === 'string' ? options.server.trim() : ''
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'pwn',
@@ -185,8 +219,9 @@ export const register: Register = on => {
     })
     // Cards outlive the session in the store; the session's state starts from them.
     const saved = await $.store.get(STORE_KEY)
-    if (Array.isArray(saved) && (await read($, cards)).length === 0) {
-      await update($, cards, () => saved as Card[])
+    if (Array.isArray(saved)) {
+      // Stored cards this session does not hold yet (another session's, an earlier one's) go first.
+      await update($, cards, list => [...(saved as Card[]).filter(c => !list.some(own => own.runId === c.runId)), ...list].slice(-KEEP))
     }
     return next(e)
   })
@@ -213,7 +248,7 @@ export const register: Register = on => {
     }
     if (sub === 'clear') {
       await update($, cards, list => list.filter(c => c.status === 'running'))
-      await $.store.set(STORE_KEY, (await read($, cards)) as unknown as never)
+      await persist($, undefined, c => c.status !== 'running')
       return { text: '끝난 카드를 지웠어.', isTextDisplayOnly: true }
     }
     if (sub === 'panel') {
@@ -225,33 +260,51 @@ export const register: Register = on => {
 
   // Every pwn-mcp result passes here on its way back to the model; read run_id and stage from it.
   on('tool.call', async ($, e, next) => {
+    const t = pwnTool(e.tool)
+    if (!t) return next(e)
     const ran = await next(e)
-    if (!e.tool.startsWith('mcp__') || ran.deny !== undefined) return ran
+    if (ran.deny !== undefined) return ran
+    const followed = pinned || (await read($, link)).server
+    if (followed && followed !== t.server) return ran
     const text = ran.text ?? (ran.isError && typeof ran.result === 'string' ? ran.result : undefined)
     if (!text || !text.includes('_pwn')) return ran
     const body = ran.isError ? null : parseBody(text)
     const meta = parseMeta(text, body)
-    if (!meta && !isObj(body?.run)) return ran
+    const run = isObj(body?.run) ? (body.run as Obj) : null
+    if (!meta) return ran
+    // The first pwn-mcp server to answer is the one this session follows (a configured name wins).
+    if (!followed) await update($, link, l => ({ ...l, server: t.server }))
+    if (meta.net === 'unisolated' || meta.net === 'off') await update($, link, l => ({ ...l, unisolated: meta.net === 'unisolated' }))
+    const runId = (run && str(run.run_id)) ?? meta.run_id
+    if (!runId) return ran
     const input: Obj = { ...(e as Obj) }
     await update($, cards, list => applyCall(list, e.tool, input, body, meta))
-    await $.store.set(STORE_KEY, (await read($, cards)) as unknown as never)
-    if (!isObj(body?.run) || str((body.run as Obj).run_id) === null) return ran
-    if (e.tool.endsWith('__run_start')) void $.ui.open({ id: PANE, title: TITLE })
+    await persist($, (await read($, cards)).find(c => c.runId === runId))
+    if (t.tool === 'run_start' && run) void $.ui.open({ id: PANE, title: TITLE })
     return ran
   }).catch(($, e, next) => next(e))
 
-  // Remote execution is confirmed by a person every time, whatever mode the run or the session is in.
+  // Reaching a real host is confirmed by a person every time, whatever mode the run or the session is
+  // in: a remote exploit run, and a shell command that asks for the network. Where the server cannot
+  // isolate local runs, a shell command that looks like it connects somewhere is asked about too.
   on('tool.check', async ($, e, next) => {
-    if (!/^mcp__.+__exploit_run$/.test(e.tool)) return next(e)
+    const t = pwnTool(e.tool)
+    if (!t || (t.tool !== 'exploit_run' && t.tool !== 'exec_command')) return next(e)
     const input = isObj(e.input) ? e.input : {}
-    const target = typeof input.target === 'string' ? input.target : 'local'
-    if (target === 'local') return next(e)
-    const base = await next(e)
-    if (base.decision === 'deny') return base
-    return {
-      decision: 'ask',
-      reason: `원격 대상 ${target}에 익스플로잇 ${String(input.script ?? '')}을(를) 실행합니다. 확인 후 진행하세요.`,
+    let reason: string | null = null
+    if (t.tool === 'exploit_run') {
+      const target = typeof input.target === 'string' ? input.target : 'local'
+      if (target !== 'local') reason = `원격 대상 ${target}에 익스플로잇 ${String(input.script ?? '')}을(를) 실행합니다. 확인 후 진행하세요.`
+    } else {
+      const command = String(input.command ?? '').slice(0, 300)
+      if (input.network === true) reason = `네트워크를 켠 셸 명령입니다: ${command}`
+      else if ((await read($, link)).unisolated && REACHES_OUT.test(command)) {
+        reason = `이 pwn-mcp는 네트워크 격리가 꺼져 있고, 명령이 다른 호스트에 접속할 수 있어 보입니다: ${command}`
+      }
     }
+    if (!reason) return next(e)
+    const base = await next(e)
+    return base.decision === 'deny' ? base : { decision: 'ask', reason }
   }).catch(($, e, next) =>
     next.called ? next(e) : { decision: 'ask', reason: 'pwn-panel: 원격 실행 확인 훅이 실패했어요. 직접 확인하세요.' },
   )
@@ -292,6 +345,7 @@ export const register: Register = on => {
                 </Text>
                 {c.overBudget && <Text color="red">예산 초과</Text>}
               </Box>
+              {c.unisolated && <Text color="red">네트워크 격리 없음: 로컬 실행도 외부에 접속할 수 있어(원격 확인이 우회될 수 있음).</Text>}
               {flag ? (
                 <Box flexDirection="row" gap={1}>
                   <Text>플래그({c.flagSource === 'remote' ? '원격' : '로컬'}):</Text>

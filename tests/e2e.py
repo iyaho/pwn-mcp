@@ -115,6 +115,29 @@ async def scenario(s: ClientSession, binary: Path):
     except RuntimeError as e:
         print("path escape:", str(e)[:120])
     print("exec:", (await call("exec_command", command="uname -m; ls"))["stdout"])
+    # network: local execution is offline (where the kernel allows a namespace); loopback still works
+    probe = ("python3 -c \"import socket;s=socket.socket();s.settimeout(3);s.connect(('192.0.2.1',80))\" 2>&1 | tail -1;"
+             "python3 -c \"import socket;a=socket.socket();a.bind(('127.0.0.1',0));a.listen();"
+             "c=socket.create_connection(a.getsockname());print('loopback ok')\"")
+    off = await call("exec_command", command=probe)
+    print("exec offline:", off["_pwn"]["net"], "|", off["stdout"].strip().replace("\n", " | "))
+    assert "loopback ok" in off["stdout"]
+    if off["_pwn"]["net"] == "off":
+        assert "unreachable" in off["stdout"], off
+    else:
+        assert off["_pwn"]["net"] == "unisolated"
+    assert (await call("exec_command", command="true", network=True))["_pwn"]["net"] == "on"
+    # an open run that forbids remote holds calls that leave its run_id out, and exec_command too
+    r3 = (await call("run_start", name="vuln-e2e", binary="vuln", target="chal.example:31337"))["run_id"]
+    for attempt in (dict(tool="exploit_run", script=tpl["path"], target="chal.example:31337"),
+                    dict(tool="exec_command", command="nc chal.example 31337", network=True)):
+        try:
+            await call(attempt.pop("tool"), **attempt)
+            raise AssertionError("remote reached past a run that forbids it")
+        except RuntimeError as e:
+            print("run forbids remote:", str(e).split("\n")[0][-110:])
+            assert "forbids remote" in str(e) or "run's remote target" in str(e)
+    await call("run_finish", run_id=r3, status="aborted")
     assert "_pwn" in (await call("list_files"))
 
     if "re_decompile" in tools:  # only in images with Ghidra + ReVa

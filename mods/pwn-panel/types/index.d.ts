@@ -30,6 +30,8 @@ export type Card = {
   exploitText: string | null
   keyCodeText: string | null
   writeupText: string | null
+  /** The server could not cut local runs off the network, so a remote host can be reached unasked. */
+  unisolated: boolean
 }
 
 declare module 'claude-code' {
@@ -38,6 +40,8 @@ declare module 'claude-code' {
       cards: Shaped<Card[]>
       /** Which card part is open: `${runId}:${stage}` or `${runId}:art:<kind>`. */
       opened: Shaped<string[]>
+      /** The pwn-mcp server this session's panel follows, and whether it runs without network isolation. */
+      link: Shaped<{ server: string; unisolated: boolean }>
     }
   }
 }

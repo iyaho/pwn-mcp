@@ -1,6 +1,14 @@
 {
   "name": "pwn-panel",
-  "version": "0.1.0",
-  "description": "CTF pwn 풀이 진행 패널: /pwn 명령, pwn-mcp 결과의 run_id·stage로 갱신되는 결과 카드, 원격 exploit_run 실행 전 확인",
-  "types": "./types/index.d.ts"
+  "version": "0.2.0",
+  "description": "CTF pwn 풀이 진행 패널: /pwn 명령, pwn-mcp 결과의 run_id·stage로 갱신되는 결과 카드, 원격 실행·네트워크 사용 전 확인",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "server": {
+      "type": "string",
+      "title": "pwn-mcp 서버 이름",
+      "description": "패널이 따를 MCP 서버 이름(mcp__<이름>__run_start의 <이름>). 비우면 세션에서 처음 응답한 pwn-mcp 서버에 고정된다.",
+      "default": ""
+    }
+  }
 }

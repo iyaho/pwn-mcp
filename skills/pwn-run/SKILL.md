@@ -83,6 +83,16 @@ pwn-mcp(MCP 서버, 도구 이름은 `mcp__<서버명>__<도구>`)로 문제 하
    예/아니오). 거절하면 건너뛴다. 진행 패널 mod가 있으면 이 호출에 확인 창도 따로 뜬다.
 8. **정리**: writeup을 쓰고 `run_finish`를 호출한 뒤 결과를 출력한다(아래 4·5절).
 
+### 네트워크
+
+- pwn-mcp의 로컬 실행(run_binary, gdb, exploit_run local, exec_command)은 네트워크 없이 돈다(루프백만 됨).
+  실제 호스트에 닿는 방법은 두 가지뿐이고, 둘 다 사용자 확인 대상이다:
+  `exploit_run target=<host:port>`(7단계)와 `exec_command network=true`(pip install, libc 내려받기 같은 설치·다운로드 전용).
+- 문제 서버에는 `exploit_run`의 target으로만 접속한다. 스크립트에 주소를 직접 적거나 `exec_command`로
+  nc·스크립트를 돌려 접속하지 않는다(로컬 실행에서는 연결 자체가 안 된다).
+- 결과의 `_pwn.net`이 `unisolated`면 그 서버는 격리를 못 하는 환경이다. 첫 브리핑에 한 줄로 알리고,
+  위 규칙을 더 엄격히 지킨다.
+
 ### mode
 
 - **auto**: 7단계 확인을 빼고 멈추지 않는다. 브리핑만 남기고 다음 단계로 간다.

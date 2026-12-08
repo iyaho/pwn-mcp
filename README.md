@@ -39,7 +39,8 @@ CTF pwn 도구를 샌드박스(Docker 컨테이너) 안에서 실행해주는 MC
 - 결과의 `flag_source`는 플래그가 감지된 곳(`remote`/`local`)이다. 로컬 값은 로컬 플래그 파일 내용이라 따로 표시한다.
 - 실패/중단으로 끝낼 때 `blocked_stage`를 안 주면 열려 있던 마지막 단계를 막힌 단계로 표시한다.
 - run 상태는 `work/<문제명>/run-<run_id>.json`에 남아서 서버가 재시작돼도 이어진다.
-- run_start에서 `allow_remote=false`면 그 run의 원격 `exploit_run`은 서버가 막는다.
+- run_start에서 `allow_remote=false`면 그 run의 원격 `exploit_run`은 서버가 막는다. `run_id`를 빼고 불러도,
+  같은 대상을 금지한 run이 열려 있으면 막는다.
 
 설치(호스트의 Claude Code 쪽):
 
@@ -112,14 +113,30 @@ claude mcp add --scope user reva -- docker run -i --rm -v "$HOME/ctf:/work" --en
 | `PWN_MCP_MAX_OUTPUT` | `20000` | 출력 최대 길이(문자) |
 | `PWN_MCP_MAX_UPLOAD` | `536870912` | `upload_url`로 받는 파일 최대 크기(바이트) |
 | `PWN_MCP_PUBLIC_URL` | 요청의 Host 헤더 | 업로드 URL에 쓸 서버 주소(프록시 뒤에 있을 때 지정) |
+| `PWN_MCP_NET_ISOLATION` | `auto` | `auto`: 되면 격리 · `off`: 끔 · `require`: 격리 못 하면 로컬 실행 거부 |
 | `PWN_MCP_REVA` | `auto` | `off`면 `re_*` 도구를 끈다 |
 | `PWN_MCP_REVA_CMD` | `mcp-reva --tool-group core-analysis` | ReVa 실행 명령 |
+
+## 네트워크 격리
+
+로컬 실행(`run_binary`, `crash_offset`, `gdb_*`, `exploit_run` local, `exec_command`)은 루프백만 있는 네트워크
+네임스페이스에서 돈다. 실제 호스트에 닿는 길은 인자로 드러나는 두 가지뿐이다:
+`exploit_run target=host:port`와 `exec_command network=true`. 그래서 스크립트에 주소를 직접 적거나
+`exec_command`로 접속해서 원격 실행 확인을 건너뛸 수 없다(패널 mod는 이 두 호출을 매번 사람에게 묻는다).
+
+- 비특권 user namespace가 필요하다. Docker에서는 `--security-opt seccomp=unconfined`(아래 실행 명령에 이미 있음).
+- 만들 수 없는 환경이면 격리 없이 실행하고 결과의 `_pwn.net`이 `unisolated`가 된다(패널 카드에 경고).
+  `PWN_MCP_NET_ISOLATION=require`면 이때 실행을 거부한다.
+- 컨테이너 안의 `127.0.0.1`도 격리된 쪽에서는 따로다. 같은 컨테이너에 띄운 문제 서버에는
+  `PWN_MCP_ALLOWED_TARGETS`에 넣고 `target=127.0.0.1:<port>`로 접속한다.
+- `_pwn.net` 값: `off`(네트워크 없이 실행) · `on`(요청해서 켬) · `unisolated`(격리 불가).
 
 ## 보안 메모
 
 - 격리는 컨테이너가 맡는다. 작업 폴더 외의 호스트 경로와 Docker 소켓은 절대 마운트하지 않는다.
-- `PWN_MCP_ALLOWED_TARGETS`는 `exploit_run`의 대상 인자만 검사한다. 스크립트나 `exec_command`가 직접 다른 곳으로 접속하는 건
-  막지 못하므로, 실제 차단은 컨테이너 네트워크 설정(방화벽, 전용 네트워크)으로 해야 한다.
+- `PWN_MCP_ALLOWED_TARGETS`는 `exploit_run`의 대상 인자만 검사한다. 네트워크 격리가 켜져 있으면 다른 로컬 실행은
+  외부에 닿지 못하지만, `exploit_run` 원격 실행과 `exec_command network=true`는 그 호출 동안 네트워크 전체를 쓴다.
+  대상 하나로만 좁히려면 컨테이너 네트워크 설정(방화벽, 전용 네트워크)으로 해야 한다.
 - HTTP 모드는 Bearer 토큰으로 보호한다. 토큰 없이는 401. 포트는 host-only IP에만 연다.
 - 파일 업로드는 `upload_url`이 주는 일회용 URL(`PUT /upload/<티켓>`)로 한다. 티켓이 곧 권한이라 Bearer 없이 받고,
   한 번 쓰면 사라지며 10분 뒤 만료된다. 바이너리 바이트가 모델을 거치지 않는다.

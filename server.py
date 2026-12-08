@@ -79,11 +79,12 @@ def tool(fn):
         run_id, stage = kw.get("run_id") or None, kw.get("stage") or 0
         args = {k: v for k, v in kw.items() if k in sig.parameters}
         cur, result, err = None, None, None
+        _call.net = None
         try:
             if run_id:
                 cur = RUNS.get(run_id)["stage"]
-                if name == "exploit_run" and args.get("target", "local") != "local":
-                    RUNS.check_remote(run_id, args["target"])
+            if name == "exploit_run" and args.get("target", "local") != "local":
+                RUNS.check_remote(run_id, args["target"])
             result = fn(**args)
         except ToolError as e:
             err = e
@@ -100,6 +101,8 @@ def tool(fn):
             meta = RUNS.meta(run_id, name, st, err is None, ms)
         except (KeyError, ValueError):
             meta = RUNS.meta(None, name, st, err is None, ms)
+        if _call.net:  # off: ran without network; on: had it by request; unisolated: could not be cut off
+            meta["net"] = _call.net
         if err is not None:
             raise ToolError(f"{err}\n_pwn={json.dumps(meta, ensure_ascii=False)}") from err
         if not isinstance(result, dict):
@@ -140,11 +143,67 @@ def _limits() -> None:
     resource.setrlimit(resource.RLIMIT_FSIZE, (256 << 20, 256 << 20))
 
 
-def run_proc(argv: list[str], *, stdin: bytes | None = None, timeout: int = 10, env: dict | None = None) -> dict:
-    """Run argv in WORK with a timeout; kill the whole process group on timeout."""
+# ---------------------------------------------------------------- network isolation
+# Everything pwn-mcp runs locally (binaries, gdb, local exploit runs, exec_command) runs in one shared
+# network namespace that has only a loopback interface. Reaching a real host then takes a call that asks
+# for the network in its arguments (exploit_run target=host:port, exec_command network=true), which a
+# client can see and put to a person. Needs unprivileged user namespaces (in Docker:
+# --security-opt seccomp=unconfined); where they are missing, calls run with the network and say so.
+NET_ISOLATION = os.environ.get("PWN_MCP_NET_ISOLATION", "auto")  # auto | off | require
+_HOLDER_SRC = (
+    "import fcntl,socket,struct,signal\n"
+    "s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n"
+    "f=struct.unpack('16sH22x',fcntl.ioctl(s,0x8913,struct.pack('16sH22x',b'lo',0)))[1]\n"  # SIOCGIFFLAGS
+    "fcntl.ioctl(s,0x8914,struct.pack('16sH22x',b'lo',f|1))\n"                              # SIOCSIFFLAGS: lo up
+    "print('ok',flush=True)\nsignal.pause()\n"
+)
+_holder: subprocess.Popen | None = None
+_holder_lock = threading.Lock()
+_isolation_off: str | None = None if NET_ISOLATION != "off" else "PWN_MCP_NET_ISOLATION=off"
+_call = threading.local()  # .net: what network the current tool call's processes had
+
+
+def offline_prefix() -> list[str]:
+    """The argv prefix that runs a command in the no-network namespace; [] where it cannot be made."""
+    global _holder, _isolation_off
+    with _holder_lock:
+        if _isolation_off:
+            return []
+        if _holder is None or _holder.poll() is not None:
+            try:
+                h = subprocess.Popen(["unshare", "-rn", "python3", "-c", _HOLDER_SRC], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                import select
+                ready = select.select([h.stdout], [], [], 15)[0] and h.stdout.readline().strip() == b"ok"
+                prefix = ["nsenter", "-t", str(h.pid), "-U", "-n", "--preserve-credentials", "--"]
+                if not ready or subprocess.run([*prefix, "true"], capture_output=True, timeout=15).returncode != 0:
+                    h.kill()
+                    raise OSError((h.stderr.read() or b"namespace not usable").decode(errors="replace").strip()[:200])
+                _holder = h
+            except (OSError, subprocess.SubprocessError) as e:
+                _isolation_off = f"no network namespace: {e}"
+                return []
+        return ["nsenter", "-t", str(_holder.pid), "-U", "-n", "--preserve-credentials", "--"]
+
+
+def sandboxed(argv: list[str], network: bool) -> list[str]:
+    """argv as it should run: offline unless network is asked for. Notes the outcome for `_pwn.net`."""
+    if network:
+        _call.net = "on"
+        return argv
+    prefix = offline_prefix()
+    if not prefix and NET_ISOLATION == "require":
+        raise RuntimeError(f"network isolation is required but unavailable ({_isolation_off})")
+    _call.net = "off" if prefix else "unisolated"
+    return prefix + argv
+
+
+def run_proc(argv: list[str], *, stdin: bytes | None = None, timeout: int = 10, env: dict | None = None,
+             network: bool = False) -> dict:
+    """Run argv in WORK with a timeout, offline unless network; kill the whole process group on timeout."""
     timeout = max(1, min(timeout, MAX_TIMEOUT))
     proc = subprocess.Popen(
-        argv, cwd=WORK, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        sandboxed(argv, network), cwd=WORK, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=True, preexec_fn=_limits, env={**os.environ, **(env or {})},
     )
     timed_out = False
@@ -385,7 +444,8 @@ def gdb_start(path: str, args: list[str] | None = None) -> dict:
     if len(_gdb) >= MAX_GDB_SESSIONS:
         raise RuntimeError(f"at most {MAX_GDB_SESSIONS} gdb sessions; stop one first")
     p = wpath(path)
-    child = pexpect.spawn("gdb", ["-q", "-nx", "--args", str(p), *(args or [])], cwd=str(WORK),
+    argv = sandboxed(["gdb", "-q", "-nx", "--args", str(p), *(args or [])], network=False)
+    child = pexpect.spawn(argv[0], argv[1:], cwd=str(WORK),
                           encoding="utf-8", codec_errors="backslashreplace", timeout=30, echo=False,
                           env={**os.environ, "TERM": "dumb"})
     child.expect(GDB_PROMPT)
@@ -496,7 +556,8 @@ def exploit_template(kind: str, binary: str, offset: int = 0, name: str = "") ->
 def exploit_run(script: str, target: str = "local", exe: str = "", timeout: int = 30,
                 extra_args: list[str] | None = None) -> dict:
     """Run a pwntools exploit script. target is 'local' or 'host:port' (remote targets must be listed in
-    PWN_MCP_ALLOWED_TARGETS). Reports output and any flag-looking strings."""
+    PWN_MCP_ALLOWED_TARGETS). A local run has no network: a script reaches a host only through target.
+    Reports output and any flag-looking strings."""
     s = wpath(script)
     argv = ["python3", str(s)]
     if exe:
@@ -509,7 +570,7 @@ def exploit_run(script: str, target: str = "local", exe: str = "", timeout: int 
             raise PermissionError(f"{target} is not in PWN_MCP_ALLOWED_TARGETS")
         argv += ["REMOTE=1", f"HOST={host}", f"PORT={port}"]
     argv += [a for a in (extra_args or []) if re.fullmatch(r"[A-Z_]+=[^\s]*|[A-Z_]+", a)]
-    res = run_proc(argv, stdin=b"", timeout=timeout, env={"PWNLIB_NOTERM": "1"})
+    res = run_proc(argv, stdin=b"", timeout=timeout, env={"PWNLIB_NOTERM": "1"}, network=target != "local")
     res["flags"] = sorted(set(FLAG_RE.findall(res["stdout"] + res["stderr"])))
     return res
 
@@ -639,10 +700,16 @@ if reva_available():
 
 # ---------------------------------------------------------------- escape hatch
 @tool
-def exec_command(command: str, timeout: int = 30) -> dict:
+def exec_command(command: str, timeout: int = 30, network: bool = False) -> dict:
     """Run a shell command in the work directory (inside the sandbox). Prefer the dedicated tools;
-    use this for anything they do not cover (pip install, quick scripts, objdump, ...)."""
-    return run_proc(["bash", "-c", command], timeout=timeout)
+    use this for anything they do not cover (quick scripts, objdump, patchelf, ...). It runs offline;
+    network=true gives it the network for installs and downloads (pip install, a libc lookup).
+    Never reach a challenge target from here: that is exploit_run with target=host:port."""
+    if network:
+        hit = RUNS.guarded_host_in(command)
+        if hit:
+            raise PermissionError(f"{hit} is a run's remote target; reach it with exploit_run target=host:port")
+    return run_proc(["bash", "-c", command], timeout=timeout, network=network)
 
 
 # ---------------------------------------------------------------- entry point
