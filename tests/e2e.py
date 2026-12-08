@@ -34,12 +34,21 @@ async def scenario(s: ClientSession, binary: Path):
 
     tools = [t.name for t in (await s.list_tools()).tools]
     print("tools:", tools)
-    print("upload:", await call("upload_file", name="vuln", content_b64=base64.b64encode(binary.read_bytes()).decode()))
-    info = await call("binary_info", path="vuln")
+    rs = await call("run_start", name="vuln-e2e", binary="vuln", goal="flag", mode="auto")
+    rid = rs["run_id"]
+    print("run_start:", rid, rs["_pwn"])
+    assert rs["_pwn"]["stage"] == 1 and rs["_pwn"]["run_id"] == rid
+    up = await call("upload_file", name="vuln", content_b64=base64.b64encode(binary.read_bytes()).decode(), run_id=rid)
+    print("upload:", up)
+    info = await call("binary_info", path="vuln", run_id=rid)
+    assert info["_pwn"] == {**info["_pwn"], "run_id": rid, "stage": 1, "tool": "binary_info", "ok": True}
+    await call("run_stage", run_id=rid, stage=1, briefing="amd64, NX on, no PIE, no canary")
     print("binary_info:", json.dumps(info, indent=1))
     print("rop_search:", (await call("rop_search", path="vuln", pattern=r"^ret$|pop rdi"))["gadgets"][:5])
     print("run_binary:", await call("run_binary", path="vuln", stdin_text="%p.%p.%p\n"))
-    off = await call("crash_offset", path="vuln")
+    await call("run_hypothesis", run_id=rid, text="stack BOF in vuln() via gets", evidence="gets(buf)")
+    off = await call("crash_offset", path="vuln", run_id=rid)
+    assert off["_pwn"]["stage"] == 4
     print("crash_offset:", {k: off[k] for k in ("signal", "pc", "offset", "found_in")})
 
     sid = (await call("gdb_start", path="vuln"))["session_id"]
@@ -48,19 +57,51 @@ async def scenario(s: ClientSession, binary: Path):
     print("gdb rip:", (await call("gdb_cmd", session_id=sid, command="info registers rip"))["output"].strip())
     print("gdb stop:", await call("gdb_stop", session_id=sid))
 
-    tpl = await call("exploit_template", kind="ret2win", binary="vuln", offset=off["offset"])
-    print("template:", tpl["path"])
-    run = await call("exploit_run", script=tpl["path"])
-    print("exploit_run flags:", run["flags"], "| rc", run["returncode"])
+    await call("run_hypothesis", run_id=rid, text="stack BOF in vuln() via gets", status="confirmed")
+    tpl = await call("exploit_template", kind="ret2win", binary="vuln", offset=off["offset"], run_id=rid)
+    print("template:", tpl["path"], tpl["_pwn"]["stage"])
+    run = await call("exploit_run", script=tpl["path"], run_id=rid)
+    print("exploit_run flags:", run["flags"], "| rc", run["returncode"], "| stage", run["_pwn"]["stage"])
+    assert run["_pwn"]["stage"] == 6
     try:
         await call("exploit_run", script=tpl["path"], target="evil.example:1337")
     except RuntimeError as e:
         print("remote allowlist:", str(e)[:120])
     try:
+        await call("exploit_run", script=tpl["path"], target="evil.example:1337", run_id=rid)
+    except RuntimeError as e:
+        print("remote not allowed in run:", str(e)[:160])
+        assert "_pwn=" in str(e) and '"stage": 7' in str(e)
+    try:
+        await call("run_finish", run_id=rid, status="success", flag="flag{guess}")
+        raise AssertionError("guessed flag accepted")
+    except RuntimeError as e:
+        print("guessed flag refused:", str(e)[:120])
+    fin = (await call("run_finish", run_id=rid, status="success", writeup_md="# vuln\n## 1. 문제 정보\n",
+                      key_code="gets(buf);", summary={"vuln": "BOF"}))["run"]
+    print("run_finish:", fin["status"], fin["flag"], fin["result"], fin["warnings"],
+          {n: s["status"] for n, s in fin["stages"].items()})
+    assert fin["flag"] == "flag{test}" and fin["result"]["local"] and fin["artifacts"]["writeup"]
+    try:
         await call("download_file", path="../../etc/passwd")
     except RuntimeError as e:
         print("path escape:", str(e)[:120])
     print("exec:", (await call("exec_command", command="uname -m; ls"))["stdout"])
+    assert "_pwn" in (await call("list_files"))
+
+    if "re_decompile" in tools:  # only in images with Ghidra + ReVa
+        print("re_analyze:", await call("re_analyze", path="vuln"))
+        funcs = await call("re_functions", path="vuln")
+        names = {f.get("name") for f in funcs.get("functions", [])} if isinstance(funcs, dict) else set()
+        print("re_functions has vuln/win:", {"vuln", "win"} <= names)
+        dec = await call("re_decompile", path="vuln", function="vuln")
+        print("re_decompile:\n" + dec["decompilation"])
+        xr = await call("re_xrefs", path="vuln", location="win", direction="to")
+        print("re_xrefs(win):", str(xr)[:200])
+        st = await call("re_strings", path="vuln", regex="flag")
+        print("re_strings(flag):", str(st)[:200])
+        assert "gets(" in dec["decompilation"] and {"vuln", "win"} <= names
+        print("DECOMPILER OK")
     assert run["flags"] == ["flag{test}"], run
     print("E2E OK")
 

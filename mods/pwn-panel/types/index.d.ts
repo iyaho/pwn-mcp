@@ -1,0 +1,42 @@
+export type StageStatus = 'pending' | 'active' | 'done' | 'failed' | 'skipped'
+
+export type Stage = { name: string; status: StageStatus; briefing: string | null }
+
+export type Hypothesis = { n: number; text: string; status: 'testing' | 'failed' | 'confirmed'; reason: string | null }
+
+export type Card = {
+  runId: string
+  name: string
+  goal: string
+  mode: string
+  target: string | null
+  status: 'running' | 'success' | 'failed' | 'aborted'
+  /** Only a flag pwn-mcp's exploit_run detected in this run. */
+  flag: string | null
+  flagsSeen: string[]
+  startedAt: number
+  elapsedS: number
+  overBudget: boolean
+  stage: number
+  stages: Record<string, Stage>
+  hypotheses: Hypothesis[]
+  attempts: number
+  local: boolean
+  remote: boolean
+  blockedStage: number | null
+  lastTool: string | null
+  artifacts: { dir: string; exploit: string | null; writeup: string | null; keyCode: string | null }
+  exploitText: string | null
+  keyCodeText: string | null
+  writeupText: string | null
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'pwn-panel': {
+      cards: Shaped<Card[]>
+      /** Which card part is open: `${runId}:${stage}` or `${runId}:art:<kind>`. */
+      opened: Shaped<string[]>
+    }
+  }
+}

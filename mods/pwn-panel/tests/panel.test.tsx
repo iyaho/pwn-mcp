@@ -1,0 +1,152 @@
+import { expect, mock, test } from 'claude-code/testing'
+
+const PANE = {
+  plugin: 'pwn-panel',
+  component: 'Pane',
+  requestId: 'pwn-panel',
+  props: {
+    title: 'pwn 풀이',
+    isFocused: false,
+    bodyColumns: 80,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 60 },
+    view: {},
+  },
+} as const
+
+const RID = 'abc123def456'
+const stages = (over: Record<string, [string, string | null]>) =>
+  Object.fromEntries(
+    ['접수', '리버싱', '취약점 가설', '프리미티브 검증', '익스플로잇 작성', '로컬 실행', '원격 실행', '정리'].map((name, i) => {
+      const [status, briefing] = over[String(i + 1)] ?? ['pending', null]
+      return [String(i + 1), { name, status, briefing }]
+    }),
+  )
+const meta = (tool: string, stage: number, ok = true) => ({ run_id: RID, stage, tool, ok, elapsed_ms: 3, run_elapsed_s: 42 })
+
+// What pwn-mcp answers for each tool, as the text the model reads.
+const ANSWERS: Record<string, unknown> = {
+  run_start: { run_id: RID, dir: 'vuln', run: { run_id: RID, name: 'vuln', goal: 'flag', mode: 'auto', target: null, status: 'running', stage: 1, stages: stages({ '1': ['active', null] }), hypotheses: [], exploit_runs: [], flags: [], artifacts: { dir: 'vuln' }, started_at: 1 }, _pwn: meta('run_start', 1) },
+  binary_info: { arch: 'amd64', _pwn: meta('binary_info', 1) },
+  crash_offset: { offset: 40, _pwn: meta('crash_offset', 4) },
+  exploit_template: { path: 'exploit_ret2win.py', content: 'from pwn import *\nio.sendline(b"A"*40)', _pwn: meta('exploit_template', 5) },
+  exploit_run: { returncode: 0, flags: ['flag{test}'], _pwn: meta('exploit_run', 6) },
+  run_finish: {
+    run: {
+      run_id: RID, name: 'vuln', goal: 'flag', mode: 'auto', target: null, status: 'success', flag: 'flag{test}', stage: 8,
+      stages: stages({ '1': ['done', 'amd64 · NX만'], '2': ['done', 'vuln()이 **gets** 사용'], '3': ['done', null], '4': ['done', 'offset 40'], '5': ['done', null], '6': ['done', null], '7': ['skipped', null], '8': ['done', null] }),
+      hypotheses: [{ n: 1, text: 'stack BOF via gets', status: 'confirmed', reason: null }],
+      exploit_runs: [{ target: 'local', flags: ['flag{test}'] }], flags: [{ flag: 'flag{test}', target: 'local' }],
+      artifacts: { dir: 'vuln', exploit: 'exploit_ret2win.py', writeup: 'vuln/writeup.md', key_code: 'vuln/key_decompile.c' },
+      result: { local: true, remote: false }, elapsed_s: 125, started_at: 1,
+    },
+    _pwn: meta('run_finish', 8),
+  },
+}
+
+test('pwn-mcp results build a result card: badge, flag, timeline, briefing, artifacts', async ($, on) => {
+  mock.store(on)
+  on('command.register', () => ({ value: { command: 'pwn' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('tool.call', (_, e) => {
+    const name = e.tool.replace(/^mcp__pwn__/, '')
+    return { result: {}, text: JSON.stringify(ANSWERS[name] ?? {}) }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  await $.tool.call({ tool: 'mcp__pwn__binary_info', path: 'vuln', run_id: RID })
+  await $.tool.call({ tool: 'mcp__pwn__crash_offset', path: 'vuln', run_id: RID })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /진행 중/ }))?.text).toContain('진행 중')
+    expect((await ui.find({ type: 'Button', text: /4 프리미티브 검증/ }))?.text).toContain('▶')
+    await ui.unmount()
+  }
+
+  await $.tool.call({ tool: 'mcp__pwn__exploit_template', kind: 'ret2win', binary: 'vuln', run_id: RID })
+  await $.tool.call({ tool: 'mcp__pwn__exploit_run', script: 'exploit_ret2win.py', run_id: RID })
+  await $.tool.call({ tool: 'mcp__pwn__run_finish', run_id: RID, status: 'success', key_code: 'gets(buf);', writeup_md: '# vuln writeup' })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /성공/ }))?.text).toContain('[성공]')
+    expect((await ui.find({ type: 'Text', text: /^flag\{test\}$/ }))?.text).toBe('flag{test}')
+    expect((await ui.find({ type: 'Button', text: /7 원격 실행/ }))?.text).toContain('건너뜀')
+    await ui.press({ key: `${RID}:2` })
+    expect((await ui.find({ type: 'Markdown', text: /gets/ }))?.text).toContain('gets')
+    await ui.press({ key: `${RID}:art:key` })
+    expect((await ui.find({ type: 'Code', text: /gets\(buf\)/ }))).toBeTruthy()
+    await ui.press({ key: `${RID}:2` })
+    await ui.press({ key: `${RID}:art:key` })
+    await ui.unmount()
+  }
+})
+
+test('an error result is read from its _pwn= line', async ($, on) => {
+  mock.store(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.call', (_, e) => {
+    const name = e.tool.replace(/^mcp__pwn__/, '')
+    if (name === 'exploit_run') {
+      const text = `FileNotFoundError: x.py does not exist\n_pwn=${JSON.stringify(meta('exploit_run', 6, false))}`
+      return { result: text, isError: true, text }
+    }
+    return { result: {}, text: JSON.stringify(ANSWERS[name] ?? {}) }
+  })
+  await $.tool.call({ tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  await $.tool.call({ tool: 'mcp__pwn__exploit_run', script: 'x.py', run_id: RID })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A refused call names the tool but opens no stage.
+  expect((await ui.find({ type: 'Text', text: /최근 exploit_run/ }))).toBeTruthy()
+  expect((await ui.find({ type: 'Button', text: /6 로컬 실행/ }))?.text).toContain('·')
+  await ui.unmount()
+})
+
+test('a remote exploit_run is put to a person; a local one is not', async ($, on) => {
+  on('tool.check', () => ({ decision: 'allow' }))
+  const remote = await $.tool.check({ tool: 'mcp__pwn__exploit_run', input: { script: 'x.py', target: '10.0.0.5:31337' } })
+  expect(remote.decision).toBe('ask')
+  expect(remote.reason).toContain('10.0.0.5:31337')
+  const local = await $.tool.check({ tool: 'mcp__pwn__exploit_run', input: { script: 'x.py', target: 'local' } })
+  expect(local.decision).toBe('allow')
+  const other = await $.tool.check({ tool: 'mcp__pwn__run_binary', input: { path: 'vuln' } })
+  expect(other.decision).toBe('allow')
+})
+
+test('a core deny of a remote run stays a deny', async ($, on) => {
+  on('tool.check', () => ({ decision: 'deny', reason: 'blocked' }))
+  const r = await $.tool.check({ tool: 'mcp__pwn__exploit_run', input: { script: 'x.py', target: '10.0.0.5:1' } })
+  expect(r.decision).toBe('deny')
+})
+
+test('/pwn solve opens the panel and submits the request', async ($, on) => {
+  mock.store(on)
+  const submitted: string[] = []
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('command.register', () => ({ value: { command: 'pwn' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  const filled: string[] = []
+  on('ui.toast', () => ({ value: undefined }))
+  on('prompt.fill', (_, e) => {
+    filled.push(e.text)
+    return { isFilled: true }
+  })
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const typed = { origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 100 } } as const
+  const r = await $.command.run({ ...typed, command: 'pwn', args: 'solve ./vuln target=1.2.3.4:9000 goal=flag mode=step' })
+  expect(r.text).toContain('pwn 풀이 시작')
+  // The kit's host refuses a submission from a command.run hook; the request then waits in the prompt box.
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+  const sent = submitted[0] ?? filled[0] ?? ''
+  expect(sent).toContain('pwn-run')
+  expect(sent).toContain('mode=step')
+  const usage = await $.command.run({ ...typed, command: 'pwn', args: 'solve' })
+  expect(usage.text).toContain('사용법')
+})

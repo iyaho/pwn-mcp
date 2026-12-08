@@ -1,0 +1,6 @@
+{
+  "name": "pwn-panel",
+  "version": "0.1.0",
+  "description": "CTF pwn 풀이 진행 패널: /pwn 명령, pwn-mcp 결과의 run_id·stage로 갱신되는 결과 카드, 원격 exploit_run 실행 전 확인",
+  "types": "./types/index.d.ts"
+}

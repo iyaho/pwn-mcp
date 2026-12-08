@@ -11,10 +11,43 @@ CTF pwn 도구를 샌드박스(Docker 컨테이너) 안에서 실행해주는 MC
 | 정적 분석 | `binary_info` (checksec·심볼·위험 import), `rop_search`, `strings_search` |
 | 동적 실행 | `run_binary`, `crash_offset` (cyclic + gdb로 RIP 오프셋), `gdb_start` / `gdb_cmd` / `gdb_stop` |
 | 익스플로잇 | `exploit_template` (ret2win · ret2libc · fmtstr · shellcode), `exploit_run` (플래그 자동 감지) |
+| 디컴파일 (`pwn-mcp:ghidra`만) | `re_analyze`, `re_functions`, `re_decompile`, `re_xrefs`, `re_strings`, `re_imports` |
+| 풀이 진행 | `run_start`, `run_stage`, `run_hypothesis`, `run_finish` |
 | 예외 처리용 | `exec_command` — 컨테이너 안 셸, 작업 폴더에서 실행 |
 
 모든 경로는 작업 폴더(`/work`) 안으로만 풀린다. 실행에는 타임아웃이 걸리고 시간 초과 시 프로세스 그룹째 종료된다.
-디컴파일은 ReVa(Ghidra MCP)를 두 번째 서버로 붙여서 쓴다 (아래 참고).
+
+## 풀이 흐름 (pwn-run)
+
+세 부분으로 나뉜다.
+
+| 부분 | 위치 | 하는 일 |
+|---|---|---|
+| pwn-run 스킬 | `skills/pwn-run/SKILL.md` | 요청 형식, 8단계 진행, 브리핑 규칙, 결과·writeup 형식 |
+| 진행 패널 mod | `mods/pwn-panel/` | `/pwn` 명령, 결과 카드 패널, 원격 실행 전 확인 |
+| 이 서버 | `runs.py` + 도구 래퍼 | run_id 발급, 결과마다 `_pwn` 메타데이터 |
+
+```
+/pwn solve ./vuln target=chal.example:31337 goal=flag mode=auto
+```
+
+- `run_start`가 run_id를 발급하고, 이후 모든 도구에 `run_id`를 넘긴다. 결과마다
+  `_pwn: {run_id, stage, stage_name, tool, ok, elapsed_ms, run_elapsed_s, over_budget}`가 붙는다
+  (에러면 메시지 끝에 `_pwn={...}` 한 줄). stage는 도구별 기본값이 있고 `stage=` 인자로 바꿀 수 있다.
+- `run_finish`는 이 run에서 `exploit_run`이 감지하지 않은 플래그를 거부하고, writeup을
+  `work/<문제명>/writeup.md`, 핵심 디컴파일 코드를 `work/<문제명>/key_decompile.c`에 저장한다.
+- run 상태는 `work/<문제명>/run-<run_id>.json`에 남아서 서버가 재시작돼도 이어진다.
+- run_start에서 `allow_remote=false`면 그 run의 원격 `exploit_run`은 서버가 막는다.
+
+설치(호스트의 Claude Code 쪽):
+
+```bash
+mkdir -p ~/.claude/skills && cp -r skills/pwn-run ~/.claude/skills/
+```
+
+```bash
+claude --plugin-dir ./mods/pwn-panel
+```
 
 ## 빌드
 
@@ -54,16 +87,16 @@ docker run -d --name pwn-mcp --restart unless-stopped --cap-add=SYS_PTRACE --sec
 claude mcp add --scope user --transport http pwn http://192.168.56.10:8765/mcp --header "Authorization: Bearer <토큰>"
 ```
 
-### ReVa (디컴파일) 붙이기
+### 디컴파일 (ReVa)
 
-`pwn-mcp:ghidra` 이미지로, 같은 작업 폴더를 마운트해서 두 번째 서버로 등록한다.
-`--tool-group core-analysis`로 필요한 도구만 켜서 컨텍스트를 아낀다.
+`pwn-mcp:ghidra` 이미지로 띄우면 pwn-mcp가 ReVa(Ghidra MCP)를 자식 프로세스로 돌리고 `re_*` 도구로 노출한다.
+그래서 A(stdio)와 B(HTTP) 모두 서버 하나로 디컴파일까지 된다. 첫 호출은 Ghidra 기동 때문에 수십 초 걸린다.
+
+ReVa의 전체 도구(86개)가 필요하면 따로 두 번째 서버로 붙일 수도 있다(stdio 전용):
 
 ```bash
-claude mcp add --scope user reva -- docker run -i --rm -v "$HOME/ctf:/work" --entrypoint mcp-reva pwn-mcp:ghidra --tool-group core-analysis
+claude mcp add --scope user reva -- docker run -i --rm -v "$HOME/ctf:/work" --entrypoint mcp-reva pwn-mcp:ghidra
 ```
-
-현재 ReVa는 stdio만 지원해서 B 방식(HTTP)으로는 아직 붙일 수 없다. 다음 단계 과제.
 
 ## 환경 변수
 
@@ -75,6 +108,8 @@ claude mcp add --scope user reva -- docker run -i --rm -v "$HOME/ctf:/work" --en
 | `PWN_MCP_FLAG_RE` | `xxx{...}` 형태 | 플래그 감지 정규식 |
 | `PWN_MCP_MAX_TIMEOUT` | `300` | 도구 실행 최대 시간(초) |
 | `PWN_MCP_MAX_OUTPUT` | `20000` | 출력 최대 길이(문자) |
+| `PWN_MCP_REVA` | `auto` | `off`면 `re_*` 도구를 끈다 |
+| `PWN_MCP_REVA_CMD` | `mcp-reva --tool-group core-analysis` | ReVa 실행 명령 |
 
 ## 보안 메모
 
@@ -93,5 +128,6 @@ gcc -w -fno-stack-protector -no-pie -o tests/vuln tests/vuln.c
 python3 tests/e2e.py tests/vuln stdio docker run -i --rm --cap-add=SYS_PTRACE --security-opt seccomp=unconfined -v "$PWD/work-e2e:/work" pwn-mcp
 ```
 
-업로드 → `binary_info` → `crash_offset`(=40) → gdb 세션 → ret2win 템플릿 → `exploit_run`에서 `flag{test}` 감지,
-원격 허용 목록과 경로 탈출 차단까지 확인한다. HTTP 모드는 `tests/e2e.py tests/vuln http <URL> <TOKEN>`.
+run_start → 업로드 → `binary_info` → `crash_offset`(=40) → gdb 세션 → ret2win 템플릿 → `exploit_run`에서 `flag{test}` 감지 →
+`run_finish`(추측한 플래그 거부 포함), 결과의 `_pwn` stage 값, 원격 허용 목록과 경로 탈출 차단, Ghidra 이미지면 `re_*`까지 확인한다.
+패널 mod 테스트는 `claude plugin test mods/pwn-panel`. HTTP 모드는 `tests/e2e.py tests/vuln http <URL> <TOKEN>`.

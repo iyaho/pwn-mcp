@@ -38,7 +38,7 @@ RUN if [ "$WITH_GHIDRA" = "1" ]; then set -e; \
       rm -rf /tmp/reverse-engineering-assistant /root/.gradle; \
     fi
 
-COPY server.py /opt/pwn-mcp/server.py
+COPY server.py reva_bridge.py runs.py /opt/pwn-mcp/
 ENV PWN_MCP_WORKDIR=/work PWNLIB_NOTERM=1 TERM=dumb
 WORKDIR /work
 EXPOSE 8765

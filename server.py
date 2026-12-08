@@ -23,6 +23,8 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+import runs
+
 WORK = Path(os.environ.get("PWN_MCP_WORKDIR", "./work")).resolve()
 WORK.mkdir(parents=True, exist_ok=True)
 MAX_OUT = int(os.environ.get("PWN_MCP_MAX_OUTPUT", "20000"))
@@ -30,32 +32,77 @@ MAX_TIMEOUT = int(os.environ.get("PWN_MCP_MAX_TIMEOUT", "300"))
 FLAG_RE = re.compile(os.environ.get("PWN_MCP_FLAG_RE", r"[A-Za-z0-9_]{2,24}\{[^}\n]{1,200}\}"))
 ALLOWED_TARGETS = {t.strip() for t in os.environ.get("PWN_MCP_ALLOWED_TARGETS", "").split(",") if t.strip()}
 MAX_GDB_SESSIONS = 4
+RUNS = runs.RunStore(WORK)
 
 mcp = MCPServer(
     "pwn-mcp",
     instructions=(
         "CTF binary exploitation tools running in a sandbox. Upload challenge files with upload_file, "
-        "triage with binary_info, find offsets with crash_offset, debug with gdb_*, then write an exploit "
+        "triage with binary_info, read code with the re_* decompiler tools (when Ghidra is installed), "
+        "find offsets with crash_offset, debug with gdb_*, then write an exploit "
         "(exploit_template) and run it with exploit_run. Use exec only for what no other tool covers. "
-        "Paths are relative to the sandbox work directory."
+        "Paths are relative to the sandbox work directory. For a whole solve, open a run with run_start and "
+        "pass its run_id to every call; results then carry _pwn {run_id, stage} for progress tracking."
     ),
 )
 
 
 # ---------------------------------------------------------------- helpers
 def tool(fn):
-    """Register fn as an MCP tool; report its failures to the model with their reason."""
+    """Register fn as an MCP tool that also takes run_id/stage and tags its result with `_pwn`.
+
+    run_id ties the call to a run from run_start; stage (1-8) overrides the tool's default stage.
+    Failures go back to the model with their reason, and carry the same `_pwn` block as text."""
     import functools
+    import inspect
+    import json
+    import time
+
+    name = fn.__name__
+    sig = inspect.signature(fn, eval_str=True)
+    own = {"run_id", "stage"} & set(sig.parameters)  # run_* tools take these as their own arguments
+    params = [p for p in sig.parameters.values() if p.name not in ("run_id", "stage")]
+    params += [sig.parameters[n] if n in own else inspect.Parameter(n, inspect.Parameter.KEYWORD_ONLY,
+                                                                    default=d, annotation=t)
+               for n, d, t in (("run_id", "", str), ("stage", 0, int)) if name != "run_start"]
+    params.sort(key=lambda p: p.default is not inspect.Parameter.empty)  # required ones first
 
     @functools.wraps(fn)
-    def wrapper(*a, **kw):
+    def wrapper(**kw):
+        t0 = time.monotonic()
+        run_id, stage = kw.get("run_id") or None, kw.get("stage") or 0
+        args = {k: v for k, v in kw.items() if k in sig.parameters}
+        cur, result, err = None, None, None
         try:
-            return fn(*a, **kw)
-        except ToolError:
-            raise
+            if run_id:
+                cur = RUNS.get(run_id)["stage"]
+                if name == "exploit_run" and args.get("target", "local") != "local":
+                    RUNS.check_remote(run_id, args["target"])
+            result = fn(**args)
+        except ToolError as e:
+            err = e
         except Exception as e:  # noqa: BLE001 - every failure goes back to the model as text
-            raise ToolError(f"{type(e).__name__}: {e}") from e
+            err = ToolError(f"{type(e).__name__}: {e}")
+        st = stage or runs.stage_for(name, args, cur)
+        if isinstance(result, dict) and result.get("run_id"):  # run_start made the run
+            run_id = run_id or result["run_id"]
+            st = st if name != "run_start" else 1
+        ms = int((time.monotonic() - t0) * 1000)
+        if run_id and not own and not (err and cur is None):
+            RUNS.record(run_id, name, st, err is None, ms, args, result)
+        try:
+            meta = RUNS.meta(run_id, name, st, err is None, ms)
+        except (KeyError, ValueError):
+            meta = RUNS.meta(None, name, st, err is None, ms)
+        if err is not None:
+            raise ToolError(f"{err}\n_pwn={json.dumps(meta, ensure_ascii=False)}") from err
+        if not isinstance(result, dict):
+            result = {"result": result}
+        return {**result, "_pwn": meta}
 
+    params = [p.replace(kind=inspect.Parameter.KEYWORD_ONLY) for p in params]
+    wrapper.__signature__ = sig.replace(parameters=params, return_annotation=dict)
+    wrapper.__annotations__ = {**{p.name: p.annotation for p in params}, "return": dict}
     return mcp.tool()(wrapper)
 
 
@@ -139,11 +186,11 @@ def download_file(path: str, max_bytes: int = 1 << 20) -> dict:
 
 
 @tool
-def list_files(subdir: str = ".") -> list[dict]:
+def list_files(subdir: str = ".") -> dict:
     """List files under a work-directory folder."""
     base = wpath(subdir)
-    return [{"path": rel(p), "size": p.stat().st_size, "exec": os.access(p, os.X_OK)}
-            for p in sorted(base.rglob("*")) if p.is_file()][:500]
+    return {"files": [{"path": rel(p), "size": p.stat().st_size, "exec": os.access(p, os.X_OK)}
+                      for p in sorted(base.rglob("*")) if p.is_file()][:500]}
 
 
 # ---------------------------------------------------------------- static analysis
@@ -193,11 +240,11 @@ def rop_search(path: str, pattern: str = r"pop rdi ; ret|^ret$|syscall", limit: 
 
 
 @tool
-def strings_search(path: str, pattern: str = "", min_len: int = 4, limit: int = 100) -> list[str]:
+def strings_search(path: str, pattern: str = "", min_len: int = 4, limit: int = 100) -> dict:
     """Printable strings in a file, optionally filtered by regex (offsets in hex)."""
     out = run_proc(["strings", "-a", "-t", "x", "-n", str(min_len), str(wpath(path))])["stdout"]
     rx = re.compile(pattern) if pattern else None
-    return [ln.strip() for ln in out.splitlines() if not rx or rx.search(ln)][:limit]
+    return {"strings": [ln.strip() for ln in out.splitlines() if not rx or rx.search(ln)][:limit]}
 
 
 # ---------------------------------------------------------------- dynamic
@@ -381,6 +428,129 @@ def exploit_run(script: str, target: str = "local", exe: str = "", timeout: int 
     res = run_proc(argv, stdin=b"", timeout=timeout, env={"PWNLIB_NOTERM": "1"})
     res["flags"] = sorted(set(FLAG_RE.findall(res["stdout"] + res["stderr"])))
     return res
+
+
+# ---------------------------------------------------------------- runs (the pwn-run flow)
+@tool
+def run_start(name: str, binary: str, goal: str = "flag", mode: str = "auto", target: str = "",
+              libc: str = "", time_budget_min: int = 0, allow_remote: bool = False) -> dict:
+    """Open a solve run and get its run_id; pass run_id to every later tool call of this solve.
+    name: challenge name (files go to work/<name>/). goal: flag | shell | leak | analyze.
+    mode: auto (run to the end) | step (stop after each stage). target: host:port, if remote.
+    allow_remote: whether exploit_run may hit target at all in this run (still confirm each time)."""
+    run = RUNS.start(name, binary, goal, mode, target, libc, time_budget_min, allow_remote)
+    return {"run_id": run["run_id"], "dir": run["name"], "run": run}
+
+
+@tool
+def run_stage(run_id: str, stage: int, status: str = "done", briefing: str = "") -> dict:
+    """Mark a stage of a run (1 접수, 2 리버싱, 3 취약점 가설, 4 프리미티브 검증, 5 익스플로잇 작성,
+    6 로컬 실행, 7 원격 실행, 8 정리) as active | done | failed | skipped, with the briefing shown for it.
+    Call it when a stage ends, not after every tool call."""
+    return {"run": RUNS.stage(run_id, stage, status, briefing)}
+
+
+@tool
+def run_hypothesis(run_id: str, text: str, status: str = "testing", reason: str = "", skill: str = "",
+                   evidence: str = "") -> dict:
+    """Record a vulnerability hypothesis of a run: testing | failed | confirmed. text names it
+    (e.g. 'stack BOF in vuln() via gets'); evidence is the code line; skill the playbook used;
+    reason says why it failed or held. Calling again with the same text updates it."""
+    return {"run": RUNS.hypothesis(run_id, text, status, reason, skill, evidence)}
+
+
+@tool
+def run_finish(run_id: str, status: str, writeup_md: str = "", flag: str = "", summary: dict | None = None,
+               key_code: str = "", blocked_stage: int = 0, next_steps: str = "") -> dict:
+    """Close a run: status success | failed | aborted. Saves writeup_md to work/<name>/writeup.md and
+    key_code (the key decompiled lines) to work/<name>/key_decompile.c. flag must be one that
+    exploit_run detected in this run (left empty, the detected one is used); a guessed flag is refused.
+    summary: {vuln, protections, technique, key_values, local, remote}. blocked_stage/next_steps: on failure."""
+    return {"run": RUNS.finish(run_id, status, writeup_md, flag, summary or {}, key_code, blocked_stage,
+                               next_steps)}
+
+
+# ---------------------------------------------------------------- decompiler (ReVa / Ghidra)
+# Registered only where ReVa is installed (the pwn-mcp:ghidra image). pwn-mcp runs ReVa as a child
+# process, so its decompiler is reachable over pwn-mcp's own transport, HTTP included.
+REVA_CMD = os.environ.get("PWN_MCP_REVA_CMD", "mcp-reva --tool-group core-analysis")
+_reva = None
+
+
+def reva():
+    global _reva
+    if _reva is None:
+        from reva_bridge import RevaBridge
+        _reva = RevaBridge(REVA_CMD)
+    return _reva
+
+
+def reva_available() -> bool:
+    import shutil
+    return (os.environ.get("PWN_MCP_REVA", "auto") != "off" and bool(os.environ.get("GHIDRA_INSTALL_DIR"))
+            and shutil.which(shlex.split(REVA_CMD)[0]) is not None)
+
+
+def _prog(path: str) -> str:
+    return reva().program(wpath(path), WORK)["programPath"]
+
+
+def re_analyze(path: str) -> dict:
+    """Load a binary into Ghidra (import + auto-analysis) and return a summary. The other re_* tools
+    do this on their own; call it first only to pay the start-up cost up front. The first call
+    starts Ghidra and can take a minute; later calls reuse it."""
+    info = reva().program(wpath(path), WORK)
+    count = reva().call("get-function-count", {"programPath": info["programPath"], "filterDefaultNames": False})
+    return {**info, "functions": count.get("count", count) if isinstance(count, dict) else count}
+
+
+def re_functions(path: str, named_only: bool = True, start: int = 0, limit: int = 100) -> dict:
+    """List functions (name, address, size). named_only hides Ghidra's FUN_xxx placeholder names."""
+    return reva().call("get-functions", {"programPath": _prog(path), "filterDefaultNames": named_only,
+                                         "startIndex": start, "maxCount": limit})
+
+
+def re_decompile(path: str, function: str, offset: int = 1, limit: int = 80,
+                 with_callees: bool = False, with_disassembly: bool = False) -> dict:
+    """Decompile one function (name or address) to C. Long functions come in chunks: raise offset to read on."""
+    res = reva().call("get-decompilation", {
+        "programPath": _prog(path), "functionNameOrAddress": function, "offset": offset, "limit": limit,
+        "includeCallees": with_callees, "includeDisassembly": with_disassembly,
+        "includeIncomingReferences": False})
+    if not isinstance(res, dict):
+        return {"result": clip(str(res))}
+    keep = ("functionName", "address", "decompSignature", "totalLines", "offset", "decompilation",
+            "callees", "disassembly")
+    return {k: res[k] for k in keep if k in res}
+
+
+def re_xrefs(path: str, location: str, direction: str = "to", limit: int = 50) -> dict:
+    """Cross-references to/from an address, symbol or function ('to', 'from' or 'both'),
+    with a line of decompiled context for code references."""
+    return reva().call("find-cross-references", {
+        "programPath": _prog(path), "location": location, "direction": direction, "limit": limit,
+        "includeContext": True, "contextLines": 1})
+
+
+def re_strings(path: str, regex: str = "", limit: int = 100, with_functions: bool = True) -> dict:
+    """Defined strings, optionally filtered by regex, with the functions that use each one."""
+    args = {"programPath": _prog(path), "maxCount": limit, "includeReferencingFunctions": with_functions}
+    if regex:
+        args["regexPattern"] = regex
+    return reva().call("get-strings", args)
+
+
+def re_imports(path: str, library: str = "") -> dict:
+    """Imported functions grouped by library."""
+    args = {"programPath": _prog(path)}
+    if library:
+        args["libraryFilter"] = library
+    return reva().call("list-imports", args)
+
+
+if reva_available():
+    for _fn in (re_analyze, re_functions, re_decompile, re_xrefs, re_strings, re_imports):
+        tool(_fn)
 
 
 # ---------------------------------------------------------------- escape hatch
