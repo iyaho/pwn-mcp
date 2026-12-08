@@ -7,7 +7,7 @@ CTF pwn 도구를 샌드박스(Docker 컨테이너) 안에서 실행해주는 MC
 
 | 그룹 | 도구 |
 |---|---|
-| 파일 | `upload_file`, `download_file`, `list_files` |
+| 파일 | `upload_url` (일회용 업로드 URL, HTTP 전용), `upload_file` (작은 파일), `read_file` (텍스트), `download_file`, `list_files` |
 | 정적 분석 | `binary_info` (checksec·심볼·위험 import), `rop_search`, `strings_search` |
 | 동적 실행 | `run_binary`, `crash_offset` (cyclic + gdb로 RIP 오프셋), `gdb_start` / `gdb_cmd` / `gdb_stop` |
 | 익스플로잇 | `exploit_template` (ret2win · ret2libc · fmtstr · shellcode), `exploit_run` (플래그 자동 감지) |
@@ -36,6 +36,8 @@ CTF pwn 도구를 샌드박스(Docker 컨테이너) 안에서 실행해주는 MC
   (에러면 메시지 끝에 `_pwn={...}` 한 줄). stage는 도구별 기본값이 있고 `stage=` 인자로 바꿀 수 있다.
 - `run_finish`는 이 run에서 `exploit_run`이 감지하지 않은 플래그를 거부하고, writeup을
   `work/<문제명>/writeup.md`, 핵심 디컴파일 코드를 `work/<문제명>/key_decompile.c`에 저장한다.
+- 결과의 `flag_source`는 플래그가 감지된 곳(`remote`/`local`)이다. 로컬 값은 로컬 플래그 파일 내용이라 따로 표시한다.
+- 실패/중단으로 끝낼 때 `blocked_stage`를 안 주면 열려 있던 마지막 단계를 막힌 단계로 표시한다.
 - run 상태는 `work/<문제명>/run-<run_id>.json`에 남아서 서버가 재시작돼도 이어진다.
 - run_start에서 `allow_remote=false`면 그 run의 원격 `exploit_run`은 서버가 막는다.
 
@@ -108,6 +110,8 @@ claude mcp add --scope user reva -- docker run -i --rm -v "$HOME/ctf:/work" --en
 | `PWN_MCP_FLAG_RE` | `xxx{...}` 형태 | 플래그 감지 정규식 |
 | `PWN_MCP_MAX_TIMEOUT` | `300` | 도구 실행 최대 시간(초) |
 | `PWN_MCP_MAX_OUTPUT` | `20000` | 출력 최대 길이(문자) |
+| `PWN_MCP_MAX_UPLOAD` | `536870912` | `upload_url`로 받는 파일 최대 크기(바이트) |
+| `PWN_MCP_PUBLIC_URL` | 요청의 Host 헤더 | 업로드 URL에 쓸 서버 주소(프록시 뒤에 있을 때 지정) |
 | `PWN_MCP_REVA` | `auto` | `off`면 `re_*` 도구를 끈다 |
 | `PWN_MCP_REVA_CMD` | `mcp-reva --tool-group core-analysis` | ReVa 실행 명령 |
 
@@ -117,6 +121,8 @@ claude mcp add --scope user reva -- docker run -i --rm -v "$HOME/ctf:/work" --en
 - `PWN_MCP_ALLOWED_TARGETS`는 `exploit_run`의 대상 인자만 검사한다. 스크립트나 `exec_command`가 직접 다른 곳으로 접속하는 건
   막지 못하므로, 실제 차단은 컨테이너 네트워크 설정(방화벽, 전용 네트워크)으로 해야 한다.
 - HTTP 모드는 Bearer 토큰으로 보호한다. 토큰 없이는 401. 포트는 host-only IP에만 연다.
+- 파일 업로드는 `upload_url`이 주는 일회용 URL(`PUT /upload/<티켓>`)로 한다. 티켓이 곧 권한이라 Bearer 없이 받고,
+  한 번 쓰면 사라지며 10분 뒤 만료된다. 바이너리 바이트가 모델을 거치지 않는다.
 
 ## 테스트
 

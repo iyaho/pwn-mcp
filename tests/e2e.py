@@ -38,8 +38,23 @@ async def scenario(s: ClientSession, binary: Path):
     rid = rs["run_id"]
     print("run_start:", rid, rs["_pwn"])
     assert rs["_pwn"]["stage"] == 1 and rs["_pwn"]["run_id"] == rid
-    up = await call("upload_file", name="vuln", content_b64=base64.b64encode(binary.read_bytes()).decode(), run_id=rid)
-    print("upload:", up)
+    try:  # http: a one-time URL, the bytes go straight to the server; stdio: no such URL
+        tk = await call("upload_url", name="vuln", run_id=rid)
+        import urllib.request
+        put = urllib.request.Request(tk["url"], data=binary.read_bytes(), method="PUT")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        print("upload_url PUT:", (await asyncio.to_thread(lambda: opener.open(put).read())).decode())
+        try:
+            await asyncio.to_thread(lambda: opener.open(put).read())
+            raise AssertionError("upload URL worked twice")
+        except urllib.error.HTTPError as e:
+            print("upload URL reuse:", e.code)
+            assert e.code == 404
+    except RuntimeError as e:
+        print("upload_url (stdio):", str(e)[:90])
+        assert "http transport" in str(e)
+        up = await call("upload_file", name="vuln", content_b64=base64.b64encode(binary.read_bytes()).decode(), run_id=rid)
+        print("upload:", up)
     info = await call("binary_info", path="vuln", run_id=rid)
     assert info["_pwn"] == {**info["_pwn"], "run_id": rid, "stage": 1, "tool": "binary_info", "ok": True}
     await call("run_stage", run_id=rid, stage=1, briefing="amd64, NX on, no PIE, no canary")
@@ -60,6 +75,10 @@ async def scenario(s: ClientSession, binary: Path):
     await call("run_hypothesis", run_id=rid, text="stack BOF in vuln() via gets", status="confirmed")
     tpl = await call("exploit_template", kind="ret2win", binary="vuln", offset=off["offset"], run_id=rid)
     print("template:", tpl["path"], tpl["_pwn"]["stage"])
+    src = await call("read_file", path=tpl["path"])
+    assert src["content"] == tpl["content"] and not src["truncated"]
+    # a stage marked failed opens again when a later call lands in it
+    await call("run_stage", run_id=rid, stage=6, status="failed", briefing="first try")
     run = await call("exploit_run", script=tpl["path"], run_id=rid)
     print("exploit_run flags:", run["flags"], "| rc", run["returncode"], "| stage", run["_pwn"]["stage"])
     assert run["_pwn"]["stage"] == 6
@@ -82,6 +101,15 @@ async def scenario(s: ClientSession, binary: Path):
     print("run_finish:", fin["status"], fin["flag"], fin["result"], fin["warnings"],
           {n: s["status"] for n, s in fin["stages"].items()})
     assert fin["flag"] == "flag{test}" and fin["result"]["local"] and fin["artifacts"]["writeup"]
+    assert fin["flag_source"] == "local" and fin["stages"]["6"]["status"] == "done", fin["stages"]["6"]
+    # a failed run with no blocked_stage: the stage it was in is the failed one
+    r2 = (await call("run_start", name="vuln-e2e", binary="vuln"))["run_id"]
+    await call("crash_offset", path="vuln", run_id=r2)
+    f2 = (await call("run_finish", run_id=r2, status="failed"))["run"]
+    a2 = (await call("run_finish", run_id=(await call("run_start", name="vuln-e2e", binary="vuln"))["run_id"],
+                     status="aborted"))["run"]
+    print("failed run:", {n: s["status"] for n, s in f2["stages"].items()}, "| aborted:", a2["stages"]["1"]["status"])
+    assert f2["stages"]["4"]["status"] == "failed" and f2["blocked_stage"] == 4 and a2["stages"]["1"]["status"] == "stopped"
     try:
         await call("download_file", path="../../etc/passwd")
     except RuntimeError as e:

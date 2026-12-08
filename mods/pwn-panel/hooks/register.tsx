@@ -11,16 +11,16 @@ import type { Card, Stage, StageStatus } from '../types'
 const PANE = 'pwn-panel'
 const TITLE = 'pwn 풀이'
 const KEEP = 30 // cards kept, newest last
-const STORE_KEY = 'cards-1'
+const STORE_KEY = 'cards-2'
 
-const cards = atom({ plugin: 'pwn-panel', key: 'cards' } as const, [], { shape: 'cards-1' })
+const cards = atom({ plugin: 'pwn-panel', key: 'cards' } as const, [], { shape: 'cards-2' })
 const opened = atom({ plugin: 'pwn-panel', key: 'opened' } as const, [], { shape: 'opened-1' })
 
 const STAGE_NAMES: Record<string, string> = {
   '1': '접수', '2': '리버싱', '3': '취약점 가설', '4': '프리미티브 검증',
   '5': '익스플로잇 작성', '6': '로컬 실행', '7': '원격 실행', '8': '정리',
 }
-const ICON: Record<StageStatus, string> = { pending: '·', active: '▶', done: '✔', failed: '✘', skipped: '–' }
+const ICON: Record<StageStatus, string> = { pending: '·', active: '▶', done: '✔', failed: '✘', skipped: '–', stopped: '■' }
 const BADGE: Record<Card['status'], { label: string; color: string }> = {
   running: { label: '진행 중', color: 'yellow' },
   success: { label: '성공', color: 'green' },
@@ -70,7 +70,7 @@ const emptyStages = (): Record<string, Stage> =>
 
 function blank(runId: string): Card {
   return {
-    runId, name: runId, goal: '?', mode: '?', target: null, status: 'running', flag: null, flagsSeen: [],
+    runId, name: runId, goal: '?', mode: '?', target: null, status: 'running', flag: null, flagSource: null,
     startedAt: 0, elapsedS: 0, overBudget: false, stage: 1, stages: emptyStages(), hypotheses: [], attempts: 0,
     local: false, remote: false, blockedStage: null, lastTool: null,
     artifacts: { dir: '', exploit: null, writeup: null, keyCode: null }, exploitText: null, keyCodeText: null, writeupText: null,
@@ -88,7 +88,12 @@ export function fromRun(r: Obj, prev: Card | undefined): Card {
   }
   const result = isObj(r.result) ? r.result : {}
   const art = isObj(r.artifacts) ? r.artifacts : {}
-  const flags = Array.isArray(r.flags) ? r.flags.map(f => (isObj(f) ? String(f.flag) : String(f))) : base.flagsSeen
+  // The flag shown: the one run_finish settled on, else the latest exploit_run saw, a remote one first.
+  const seen = Array.isArray(r.flags) ? r.flags.filter(isObj) : []
+  const remoteSeen = seen.filter(f => f.target !== 'local')
+  const final = str(r.flag)
+  const pick = final ? seen.filter(f => f.flag === final).sort(f => (f.target === 'local' ? 1 : -1))[0] : (remoteSeen.length ? remoteSeen : seen).at(-1)
+  const source = (str(r.flag_source) as Card['flagSource']) ?? (pick ? (pick.target === 'local' ? 'local' : 'remote') : null)
   return {
     ...base,
     runId: String(r.run_id),
@@ -98,8 +103,8 @@ export function fromRun(r: Obj, prev: Card | undefined): Card {
     target: str(r.target),
     status: (str(r.status) as Card['status']) ?? base.status,
     // run_finish refuses a flag exploit_run did not detect, so r.flag is always a detected one.
-    flag: str(r.flag) ?? base.flag,
-    flagsSeen: flags,
+    flag: final ?? (pick ? String(pick.flag) : base.flag),
+    flagSource: final || pick ? source : base.flagSource,
     startedAt: typeof r.started_at === 'number' ? r.started_at : base.startedAt,
     elapsedS: typeof r.elapsed_s === 'number' ? r.elapsed_s : base.elapsedS,
     stage: typeof r.stage === 'number' ? r.stage : base.stage,
@@ -135,7 +140,8 @@ export function applyCall(list: Card[], tool: string, input: Obj, body: Obj | nu
     const n = meta.stage ? String(meta.stage) : null
     if (n && meta.ok && !run) {
       const st = card.stages[n] ?? { name: STAGE_NAMES[n] ?? n, status: 'pending', briefing: null }
-      card.stages = { ...card.stages, [n]: st.status === 'pending' ? { ...st, status: 'active' } : st }
+      // A stage that failed or was skipped earlier is open again; a finished one stays finished.
+      card.stages = { ...card.stages, [n]: st.status === 'done' ? st : { ...st, status: 'active' } }
       card.stage = Number(n)
     }
   }
@@ -147,9 +153,10 @@ export function applyCall(list: Card[], tool: string, input: Obj, body: Obj | nu
     if (short === 'exploit_run') {
       const flags = Array.isArray(body.flags) ? body.flags.map(String) : []
       card.attempts += run ? 0 : 1
-      card.flagsSeen = [...new Set([...card.flagsSeen, ...flags])]
       const remote = typeof input.target === 'string' && input.target !== 'local'
-      if (flags.length) card = remote ? { ...card, remote: true } : { ...card, local: true }
+      const last = flags[flags.length - 1]
+      if (last && remote) card = { ...card, remote: true, flag: last, flagSource: 'remote' }
+      else if (last) card = card.flagSource === 'remote' ? { ...card, local: true } : { ...card, local: true, flag: last, flagSource: 'local' }
       card.artifacts = { ...card.artifacts, exploit: str(input.script) ?? card.artifacts.exploit }
     }
   }
@@ -268,7 +275,7 @@ export const register: Register = on => {
       <Box flexDirection="column" gap={1}>
         {[...list].reverse().map(c => {
           const badge = BADGE[c.status] ?? BADGE.running
-          const flag = c.flag ?? (c.flagsSeen.length ? c.flagsSeen[c.flagsSeen.length - 1] : null)
+          const flag = c.flag
           const arts: { kind: string; label: string; path: string | null; body: string | null; lang: string }[] = [
             { kind: 'exploit', label: '익스플로잇 스크립트', path: c.artifacts.exploit, body: c.exploitText, lang: 'python' },
             { kind: 'writeup', label: 'writeup', path: c.artifacts.writeup, body: c.writeupText, lang: 'markdown' },
@@ -287,9 +294,8 @@ export const register: Register = on => {
               </Box>
               {flag ? (
                 <Box flexDirection="row" gap={1}>
-                  <Text>플래그:</Text>
-                  <Text bold color="green">{flag}</Text>
-                  {!c.flag && <Text dimColor>(감지됨)</Text>}
+                  <Text>플래그({c.flagSource === 'remote' ? '원격' : '로컬'}):</Text>
+                  <Text bold color={c.flagSource === 'remote' ? 'green' : 'yellow'}>{flag}</Text>
                   <Button key={`${c.runId}:copy`} dimColor onPress={p => $.ui.copy({ text: flag, surface: p.surface })}>
                     복사
                   </Button>
@@ -297,6 +303,7 @@ export const register: Register = on => {
               ) : (
                 <Text dimColor>플래그: {c.status === 'running' ? '아직 없음' : '감지 안 됨'}</Text>
               )}
+              {flag && c.flagSource !== 'remote' && <Text dimColor>로컬 실행에서 나온 값이라 실제 플래그가 아닐 수 있어.</Text>}
               <Text dimColor>
                 로컬 {c.local ? '✔' : '·'} / 원격 {c.remote ? '✔' : c.stages['7']?.status === 'skipped' ? '–' : '·'} · 실행 {c.attempts}회 ·
                 가설 {c.hypotheses.length}개{c.lastTool && c.status === 'running' ? ` · 최근 ${c.lastTool}` : ''}
@@ -307,7 +314,7 @@ export const register: Register = on => {
                   return (
                     <Box flexDirection="column">
                       <Button key={k} plain dimColor={s.status === 'pending' || s.status === 'skipped'} onPress={toggle(k)}>
-                        {`${ICON[s.status] ?? '·'} ${n} ${s.name}${s.status === 'skipped' ? ' (건너뜀)' : ''}${s.briefing ? (open.has(k) ? ' ▾' : ' ▸') : ''}`}
+                        {`${ICON[s.status] ?? '·'} ${n} ${s.name}${s.status === 'skipped' ? ' (건너뜀)' : s.status === 'stopped' ? ' (중단)' : ''}${s.briefing ? (open.has(k) ? ' ▾' : ' ▸') : ''}`}
                       </Button>
                       {open.has(k) && (s.briefing ? <Markdown text={s.briefing} /> : <Text dimColor>  브리핑 없음</Text>)}
                     </Box>

@@ -14,9 +14,12 @@ import base64
 import hmac
 import os
 import re
+import secrets
 import shlex
 import signal
 import subprocess
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -32,12 +35,15 @@ MAX_TIMEOUT = int(os.environ.get("PWN_MCP_MAX_TIMEOUT", "300"))
 FLAG_RE = re.compile(os.environ.get("PWN_MCP_FLAG_RE", r"[A-Za-z0-9_]{2,24}\{[^}\n]{1,200}\}"))
 ALLOWED_TARGETS = {t.strip() for t in os.environ.get("PWN_MCP_ALLOWED_TARGETS", "").split(",") if t.strip()}
 MAX_GDB_SESSIONS = 4
+MAX_UPLOAD = int(os.environ.get("PWN_MCP_MAX_UPLOAD", str(512 << 20)))
+UPLOAD_TTL = 600  # seconds an upload URL stays valid
 RUNS = runs.RunStore(WORK)
 
 mcp = MCPServer(
     "pwn-mcp",
     instructions=(
-        "CTF binary exploitation tools running in a sandbox. Upload challenge files with upload_file, "
+        "CTF binary exploitation tools running in a sandbox. Get challenge files in with upload_url "
+        "(curl from the client; never paste a binary as base64), "
         "triage with binary_info, read code with the re_* decompiler tools (when Ghidra is installed), "
         "find offsets with crash_offset, debug with gdb_*, then write an exploit "
         "(exploit_template) and run it with exploit_run. Use exec only for what no other tool covers. "
@@ -167,7 +173,9 @@ def input_bytes(text: str | None, hex_data: str | None) -> bytes:
 # ---------------------------------------------------------------- files
 @tool
 def upload_file(name: str, content_b64: str, executable: bool = True) -> dict:
-    """Write a file (base64 content) into the work directory, e.g. a challenge binary or libc."""
+    """Write a small file (base64 content) into the work directory. The content passes through the
+    conversation, so keep it to a few KB (a script, a patch). For binaries and libcs use upload_url
+    (http transport) or put the file in the mounted work folder (stdio)."""
     path = wpath(name, must_exist=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(base64.b64decode(content_b64))
@@ -176,9 +184,85 @@ def upload_file(name: str, content_b64: str, executable: bool = True) -> dict:
     return {"path": rel(path), "size": path.stat().st_size}
 
 
+# One-time upload URLs: the client machine sends the file straight to this server with curl, so a
+# binary's bytes never pass through the model. The ticket in the URL is the credential (no Bearer).
+HTTP = {"on": False, "base": os.environ.get("PWN_MCP_PUBLIC_URL", "").rstrip("/")}
+_tickets: dict[str, dict] = {}
+_tickets_lock = threading.Lock()
+
+
+@tool
+def upload_url(name: str, executable: bool = True) -> dict:
+    """Get a one-time URL for uploading a file (challenge binary, libc) from the client machine straight
+    into the work directory as `name`. Then run on the client: curl -sS -T <local file> '<url>'
+    The URL works once and expires in 10 minutes. http transport only."""
+    if not HTTP["on"]:
+        raise RuntimeError("upload_url needs the http transport; in stdio mode put the file in the mounted "
+                           "work folder, or use upload_file for a small file")
+    if not HTTP["base"]:
+        raise RuntimeError("the server does not know its own address yet; set PWN_MCP_PUBLIC_URL")
+    path = wpath(name, must_exist=False)
+    ticket = secrets.token_urlsafe(32)
+    now = time.time()
+    with _tickets_lock:
+        for k in [k for k, t in _tickets.items() if t["expires"] < now]:
+            del _tickets[k]
+        _tickets[ticket] = {"path": str(path), "executable": executable, "expires": now + UPLOAD_TTL}
+    url = f"{HTTP['base']}/upload/{ticket}"
+    return {"url": url, "method": "PUT", "path": rel(path), "expires_s": UPLOAD_TTL, "max_bytes": MAX_UPLOAD,
+            "curl": f"curl -sS -T <local file> '{url}'"}
+
+
+async def upload_endpoint(scope, receive, send):
+    """PUT /upload/<ticket>: stream the request body into the ticket's file."""
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+
+    async def reply(status: int, body: dict):
+        await JSONResponse(body, status_code=status)(scope, receive, send)
+
+    if scope["method"] not in ("PUT", "POST"):
+        return await reply(405, {"error": "use PUT"})
+    with _tickets_lock:
+        t = _tickets.pop(scope["path"].rsplit("/", 1)[-1], None)
+    if not t or t["expires"] < time.time():
+        return await reply(404, {"error": "unknown or expired upload URL; ask for a new one with upload_url"})
+    dest = Path(t["path"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    size = 0
+    with open(tmp, "wb") as f:
+        async for chunk in Request(scope, receive).stream():
+            size += len(chunk)
+            if size > MAX_UPLOAD:
+                break
+            f.write(chunk)
+    if size > MAX_UPLOAD:
+        tmp.unlink(missing_ok=True)
+        return await reply(413, {"error": f"file is larger than {MAX_UPLOAD} bytes"})
+    tmp.replace(dest)
+    if t["executable"]:
+        dest.chmod(0o755)
+    await reply(200, {"path": rel(dest), "size": size})
+
+
+@tool
+def read_file(path: str, offset: int = 0, max_chars: int = 20000) -> dict:
+    """Read a text file from the work directory as text (an exploit script, a writeup, a log).
+    A long file comes in pages: raise offset to read on."""
+    p = wpath(path)
+    if p.stat().st_size > 8 << 20:
+        raise ValueError("file is larger than 8 MB; read part of it with exec_command (head, sed -n)")
+    text = p.read_text(errors="backslashreplace")
+    chunk = text[max(0, offset):max(0, offset) + max(1, min(max_chars, MAX_OUT))]
+    return {"path": rel(p), "total_chars": len(text), "offset": max(0, offset),
+            "truncated": max(0, offset) + len(chunk) < len(text), "content": chunk}
+
+
 @tool
 def download_file(path: str, max_bytes: int = 1 << 20) -> dict:
-    """Read a file from the work directory as base64 (truncated to max_bytes)."""
+    """Read a file from the work directory as base64 (truncated to max_bytes). For a text file use
+    read_file, which returns text."""
     p = wpath(path)
     data = p.read_bytes()
     return {"path": rel(p), "size": len(data), "truncated": len(data) > max_bytes,
@@ -586,11 +670,20 @@ def main() -> None:
     )
     expected = f"Bearer {token}".encode()
 
+    HTTP["on"] = True
+    fixed_base = bool(HTTP["base"])
+
     async def auth(scope, receive, send):
         if scope["type"] == "http":
-            got = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(got, expected):
+            if scope["path"].startswith("/upload/"):
+                return await upload_endpoint(scope, receive, send)
+            headers = dict(scope["headers"])
+            if not hmac.compare_digest(headers.get(b"authorization", b""), expected):
                 return await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+            if not fixed_base and headers.get(b"host"):
+                # The address this client reaches us by: what its upload URLs must point at.
+                proto = headers.get(b"x-forwarded-proto", b"http").decode("latin-1")
+                HTTP["base"] = f"{proto}://{headers[b'host'].decode('latin-1')}"
         return await app(scope, receive, send)
 
     uvicorn.run(auth, host=a.host, port=a.port, log_level="warning")

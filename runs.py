@@ -16,14 +16,14 @@ from pathlib import Path
 
 STAGES = {1: "접수", 2: "리버싱", 3: "취약점 가설", 4: "프리미티브 검증",
           5: "익스플로잇 작성", 6: "로컬 실행", 7: "원격 실행", 8: "정리"}
-STAGE_STATUS = ("pending", "active", "done", "failed", "skipped")
+STAGE_STATUS = ("pending", "active", "done", "failed", "skipped", "stopped")
 GOALS = ("flag", "shell", "leak", "analyze")
 MODES = ("auto", "step")
 WRITEUP_SECTIONS = ("문제 정보", "분석", "익스플로잇 전략", "최종 익스플로잇", "실패한 시도")
 
 # Default stage of each tool; exploit_run depends on its target and is decided in stage_for().
 TOOL_STAGE = {
-    "run_start": 1, "upload_file": 1, "binary_info": 1,
+    "run_start": 1, "upload_file": 1, "upload_url": 1, "binary_info": 1,
     "re_analyze": 2, "re_functions": 2, "re_decompile": 2, "re_xrefs": 2, "re_strings": 2, "re_imports": 2,
     "run_binary": 4, "crash_offset": 4, "gdb_start": 4, "gdb_cmd": 4, "gdb_stop": 4,
     "exploit_template": 5, "run_finish": 8,
@@ -95,9 +95,8 @@ class RunStore:
 
     def _touch(self, run: dict, stage: int) -> None:
         st = run["stages"][str(stage)]
-        if st["status"] == "pending":
-            st["status"] = "active"
-            st["started_at"] = time.time()
+        if st["status"] != "done":  # a stage that failed or was skipped earlier is open again
+            st.update(status="active", started_at=st["started_at"] or time.time(), ended_at=None)
         run["stage"] = stage
 
     def record(self, run_id: str, tool: str, stage: int | None, ok: bool, elapsed_ms: int,
@@ -106,7 +105,7 @@ class RunStore:
         with self.lock:
             run = self.get(run_id)
             run["calls"] += 1
-            if stage and ok:  # a refused or failed call does not open its stage
+            if stage and ok and run["status"] == "running":  # a refused or failed call opens no stage
                 self._touch(run, stage)
                 run["stages"][str(stage)]["calls"] += 1
             if tool == "exploit_run" and isinstance(result, dict) and ok:
@@ -146,8 +145,8 @@ class RunStore:
     def stage(self, run_id: str, stage: int, status: str, briefing: str) -> dict:
         if stage not in STAGES:
             raise ValueError("stage must be 1..8")
-        if status not in STAGE_STATUS[1:]:
-            raise ValueError(f"status must be one of {STAGE_STATUS[1:]}")
+        if status not in STAGE_STATUS[1:5]:
+            raise ValueError(f"status must be one of {STAGE_STATUS[1:5]}")
         with self.lock:
             run = self.get(run_id)
             st = run["stages"][str(stage)]
@@ -195,6 +194,12 @@ class RunStore:
             if not flag and detected and status == "success":
                 remote = [x["flag"] for x in run["flags"] if x["target"] != "local"]
                 flag = (remote or detected)[-1]
+            # Where the reported flag was seen. A local one is whatever the local flag file held,
+            # usually a placeholder, so clients must label it.
+            flag_source = None
+            if flag:
+                seen_at = {x["target"] for x in run["flags"] if x["flag"] == flag}
+                flag_source = "remote" if seen_at - {"local"} else "local"
             d = self.work / run["name"]
             d.mkdir(parents=True, exist_ok=True)
             warnings = []
@@ -208,20 +213,24 @@ class RunStore:
                 (d / "key_decompile.c").write_text(key_code)
                 run["artifacts"]["key_code"] = f"{run['name']}/key_decompile.c"
             now = time.time()
+            if status != "success" and blocked_stage not in STAGES:
+                # Not told where it stopped: the furthest stage that was open or had failed.
+                open_ = [int(n) for n, st in run["stages"].items() if n != "8" and st["status"] in ("active", "failed")]
+                blocked_stage = max(open_, default=0)
             for n, st in run["stages"].items():
                 if st["status"] == "active":
-                    blocked_here = status != "success" and int(n) == blocked_stage
-                    st.update(status="failed" if blocked_here else "done", ended_at=now)
+                    st.update(status="done", ended_at=now)
                 elif st["status"] == "pending" and n != "8":
                     st["status"] = "skipped"
-            if blocked_stage in STAGES and status != "success":
-                run["stages"][str(blocked_stage)].update(status="failed", ended_at=now)
+            if blocked_stage in STAGES and blocked_stage != 8 and status != "success":
+                run["stages"][str(blocked_stage)].update(status="failed" if status == "failed" else "stopped",
+                                                         ended_at=now)
             run["stages"]["8"].update(status="done", ended_at=now, started_at=run["stages"]["8"]["started_at"] or now)
             # local/remote success: a detected flag, unless the summary says otherwise (goal shell/leak)
             summary = summary or {}
             local_ok = summary.get("local", any(x["target"] == "local" and x.get("flags") for x in run["exploit_runs"]))
             remote_ok = summary.get("remote", any(x["target"] != "local" and x.get("flags") for x in run["exploit_runs"]))
-            run.update(status=status, finished_at=now, stage=8, flag=flag or None,
+            run.update(status=status, finished_at=now, stage=8, flag=flag or None, flag_source=flag_source,
                        summary=summary, blocked_stage=blocked_stage or None, next_steps=next_steps or None,
                        result={"local": local_ok, "remote": remote_ok,
                                "attempts": len(run["exploit_runs"]),

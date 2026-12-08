@@ -15,6 +15,10 @@ const PANE = {
 } as const
 
 const RID = 'abc123def456'
+// pwn-mcp's tools are not among the MCP tools this checkout declares (its server name differs per
+// install), so the tests call them through a loosely typed helper.
+type Kit = { tool: { call: (input: never) => Promise<{ deny?: string; isError?: boolean }> } }
+const callTool = ($: Kit, input: Record<string, unknown>) => $.tool.call(input as never)
 const stages = (over: Record<string, [string, string | null]>) =>
   Object.fromEntries(
     ['접수', '리버싱', '취약점 가설', '프리미티브 검증', '익스플로잇 작성', '로컬 실행', '원격 실행', '정리'].map((name, i) => {
@@ -33,7 +37,7 @@ const ANSWERS: Record<string, unknown> = {
   exploit_run: { returncode: 0, flags: ['flag{test}'], _pwn: meta('exploit_run', 6) },
   run_finish: {
     run: {
-      run_id: RID, name: 'vuln', goal: 'flag', mode: 'auto', target: null, status: 'success', flag: 'flag{test}', stage: 8,
+      run_id: RID, name: 'vuln', goal: 'flag', mode: 'auto', target: null, status: 'success', flag: 'flag{test}', flag_source: 'local', stage: 8,
       stages: stages({ '1': ['done', 'amd64 · NX만'], '2': ['done', 'vuln()이 **gets** 사용'], '3': ['done', null], '4': ['done', 'offset 40'], '5': ['done', null], '6': ['done', null], '7': ['skipped', null], '8': ['done', null] }),
       hypotheses: [{ n: 1, text: 'stack BOF via gets', status: 'confirmed', reason: null }],
       exploit_runs: [{ target: 'local', flags: ['flag{test}'] }], flags: [{ flag: 'flag{test}', target: 'local' }],
@@ -55,9 +59,9 @@ test('pwn-mcp results build a result card: badge, flag, timeline, briefing, arti
   })
 
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
-  await $.tool.call({ tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
-  await $.tool.call({ tool: 'mcp__pwn__binary_info', path: 'vuln', run_id: RID })
-  await $.tool.call({ tool: 'mcp__pwn__crash_offset', path: 'vuln', run_id: RID })
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  await callTool($, { tool: 'mcp__pwn__binary_info', path: 'vuln', run_id: RID })
+  await callTool($, { tool: 'mcp__pwn__crash_offset', path: 'vuln', run_id: RID })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
@@ -66,14 +70,17 @@ test('pwn-mcp results build a result card: badge, flag, timeline, briefing, arti
     await ui.unmount()
   }
 
-  await $.tool.call({ tool: 'mcp__pwn__exploit_template', kind: 'ret2win', binary: 'vuln', run_id: RID })
-  await $.tool.call({ tool: 'mcp__pwn__exploit_run', script: 'exploit_ret2win.py', run_id: RID })
-  await $.tool.call({ tool: 'mcp__pwn__run_finish', run_id: RID, status: 'success', key_code: 'gets(buf);', writeup_md: '# vuln writeup' })
+  await callTool($, { tool: 'mcp__pwn__exploit_template', kind: 'ret2win', binary: 'vuln', run_id: RID })
+  await callTool($, { tool: 'mcp__pwn__exploit_run', script: 'exploit_ret2win.py', run_id: RID })
+  await callTool($, { tool: 'mcp__pwn__run_finish', run_id: RID, status: 'success', key_code: 'gets(buf);', writeup_md: '# vuln writeup' })
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
     expect((await ui.find({ type: 'Text', text: /성공/ }))?.text).toContain('[성공]')
     expect((await ui.find({ type: 'Text', text: /^flag\{test\}$/ }))?.text).toBe('flag{test}')
+    // The only flag came from the local run: it is labelled as such.
+    expect((await ui.find({ type: 'Text', text: /플래그\(로컬\)/ }))).toBeTruthy()
+    expect((await ui.find({ type: 'Text', text: /실제 플래그가 아닐 수/ }))).toBeTruthy()
     expect((await ui.find({ type: 'Button', text: /7 원격 실행/ }))?.text).toContain('건너뜀')
     await ui.press({ key: `${RID}:2` })
     expect((await ui.find({ type: 'Markdown', text: /gets/ }))?.text).toContain('gets')
@@ -96,12 +103,61 @@ test('an error result is read from its _pwn= line', async ($, on) => {
     }
     return { result: {}, text: JSON.stringify(ANSWERS[name] ?? {}) }
   })
-  await $.tool.call({ tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
-  await $.tool.call({ tool: 'mcp__pwn__exploit_run', script: 'x.py', run_id: RID })
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  await callTool($, { tool: 'mcp__pwn__exploit_run', script: 'x.py', run_id: RID })
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   // A refused call names the tool but opens no stage.
   expect((await ui.find({ type: 'Text', text: /최근 exploit_run/ }))).toBeTruthy()
   expect((await ui.find({ type: 'Button', text: /6 로컬 실행/ }))?.text).toContain('·')
+  await ui.unmount()
+})
+
+test('a stage that failed opens again on a later call, and a stopped stage is drawn', async ($, on) => {
+  mock.store(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  let reply: unknown = {}
+  on('tool.call', () => ({ result: {}, text: JSON.stringify(reply) }))
+  const run = (over: Record<string, [string, string | null]>, more = {}) => ({
+    run: { run_id: RID, name: 'vuln', goal: 'flag', mode: 'auto', target: null, status: 'running', stage: 6, stages: stages(over), hypotheses: [], exploit_runs: [], flags: [], artifacts: { dir: 'vuln' }, started_at: 1, ...more },
+    _pwn: meta('run_stage', 6),
+  })
+  reply = run({ '6': ['failed', '1차 실패'] })
+  await callTool($, { tool: 'mcp__pwn__run_stage', run_id: RID, stage: 6, status: 'failed' })
+  reply = { returncode: 0, flags: [], _pwn: meta('exploit_run', 6) }
+  await callTool($, { tool: 'mcp__pwn__exploit_run', script: 'x.py', run_id: RID })
+  const first = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await first.find({ type: 'Button', text: /6 로컬 실행/ }))?.text).toContain('▶')
+  await first.unmount()
+  reply = run({ '6': ['stopped', null] }, { status: 'aborted' })
+  await callTool($, { tool: 'mcp__pwn__run_finish', run_id: RID, status: 'aborted' })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Button', text: /6 로컬 실행/ }))?.text).toContain('중단')
+  expect((await ui.find({ type: 'Text', text: /\[중단\]/ }))).toBeTruthy()
+  await ui.unmount()
+})
+
+test('a remote flag replaces a local one and is labelled remote', async ($, on) => {
+  mock.store(on)
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('tool.check', () => ({ decision: 'allow' }))
+  let reply: unknown = ANSWERS.run_start
+  on('tool.call', () => ({ result: {}, text: JSON.stringify(reply) }))
+  await callTool($, { tool: 'mcp__pwn__run_start', name: 'vuln', binary: 'vuln' })
+  reply = { returncode: 0, flags: ['flag{local_dummy}'], _pwn: meta('exploit_run', 6) }
+  await callTool($, { tool: 'mcp__pwn__exploit_run', script: 'x.py', run_id: RID })
+  // The mod's own check asks a person about a remote run; here the call is made as already decided.
+  reply = { returncode: 0, flags: ['flag{real}'], _pwn: meta('exploit_run', 7) }
+  const remote = await callTool($, { tool: 'mcp__pwn__exploit_run', script: 'x.py', target: '10.0.0.5:31337', run_id: RID })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text).join(' | ')
+  if (remote.deny !== undefined || remote.isError) {
+    // No person in a test: the remote call was refused, and the local flag stays labelled local.
+    expect(texts).toContain('플래그(로컬)')
+    expect(texts).toContain('flag{local_dummy}')
+  } else {
+    expect(texts).toContain('플래그(원격)')
+    expect(texts).toContain('flag{real}')
+  }
   await ui.unmount()
 })
 

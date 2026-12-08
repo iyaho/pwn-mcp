@@ -1,4 +1,4 @@
-export type StageStatus = 'pending' | 'active' | 'done' | 'failed' | 'skipped'
+export type StageStatus = 'pending' | 'active' | 'done' | 'failed' | 'skipped' | 'stopped'
 
 export type Stage = { name: string; status: StageStatus; briefing: string | null }
 
@@ -13,7 +13,8 @@ export type Card = {
   status: 'running' | 'success' | 'failed' | 'aborted'
   /** Only a flag pwn-mcp's exploit_run detected in this run. */
   flag: string | null
-  flagsSeen: string[]
+  /** Where it was seen: a local one is whatever the local flag file held, often a placeholder. */
+  flagSource: 'local' | 'remote' | null
   startedAt: number
   elapsedS: number
   overBudget: boolean
